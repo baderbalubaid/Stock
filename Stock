@@ -171,6 +171,7 @@ function setupSystem() {
 
 
 
+
 function updateDailyPrices() {
   const lock = LockService.getScriptLock();
 
@@ -236,8 +237,7 @@ function updateDailyPrices() {
       return Utilities.formatDate(date, timezone, 'yyyy-MM-dd');
     }
 
-    // Remove old duplicates.
-    // Keep the last occurrence of each Date + Symbol.
+    // Remove old duplicates and keep the last occurrence.
     const lastRow = pricesSheet.getLastRow();
     let existingData = [];
 
@@ -281,7 +281,7 @@ function updateDailyPrices() {
       existingData = uniqueRows;
     }
 
-    // Skip API updates on Friday and Saturday.
+    // Skip Friday and Saturday.
     if (day === '5' || day === '6') {
       formatDailyPrices();
       return;
@@ -302,7 +302,6 @@ function updateDailyPrices() {
       throw new Error('Maximum 90 active stocks allowed.');
     }
 
-    // Build one row location per Date + Symbol.
     const rowMap = new Map();
 
     existingData.forEach((row, index) => {
@@ -314,7 +313,8 @@ function updateDailyPrices() {
       }
     });
 
-    activeStocks.forEach(stock => {
+    for (let i = 0; i < activeStocks.length; i++) {
+      const stock = activeStocks[i];
       const symbol = String(stock[0]).trim().toUpperCase();
 
       try {
@@ -327,7 +327,7 @@ function updateDailyPrices() {
           muteHttpExceptions: true
         });
 
-        // Retry once only when API returns 429.
+        // Retry once after 15 seconds if rate limited.
         if (response.getResponseCode() === 429) {
           Utilities.sleep(15000);
 
@@ -383,9 +383,11 @@ function updateDailyPrices() {
         ]);
       }
 
-      // Wait 10 seconds before the next stock request.
-      Utilities.sleep(10000);
-    });
+      // Wait 10 seconds between requests, not after the last one.
+      if (i < activeStocks.length - 1) {
+        Utilities.sleep(10000);
+      }
+    }
 
     formatDailyPrices();
     updateDashboard();
@@ -397,6 +399,7 @@ function updateDailyPrices() {
     lock.releaseLock();
   }
 }
+
 
 
 
@@ -622,6 +625,7 @@ function onOpen() {
 
 
 
+
 function handleEdit(e) {
   if (!e || !e.range) return;
 
@@ -633,42 +637,115 @@ function handleEdit(e) {
 
   if (e.range.getNumRows() !== 1 || e.range.getNumColumns() !== 1) return;
 
-  
-if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
-  const lock = LockService.getDocumentLock();
+  // DIVIDENDS
+  if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
+    const lock = LockService.getDocumentLock();
 
-  if (!lock.tryLock(10000)) {
-    ss.toast('Another update is running.', 'Please wait', 5);
+    if (!lock.tryLock(10000)) {
+      ss.toast('Another update is running.', 'Please wait', 5);
+      return;
+    }
+
+    try {
+      const systemData = ss.getSheetByName('System Data');
+
+      if (!systemData) {
+        throw new Error('System Data sheet not found.');
+      }
+
+      const symbol = String(
+        sheet.getRange(row, 1).getValue() || ''
+      ).trim().toUpperCase();
+
+      const amount = Number(
+        sheet.getRange(row, 2).getValue()
+      ) || 0;
+
+      const dateCell = sheet.getRange(row, 3);
+
+      if (symbol && amount > 0 && !dateCell.getValue()) {
+        dateCell.setValue(new Date());
+      }
+
+      const eventDate = dateCell.getValue() || new Date();
+      const data = systemData.getDataRange().getValues();
+      const matchingRows = [];
+
+      // Find the existing dividend record for this Dividends row.
+      for (let i = 1; i < data.length; i++) {
+        const event = data[i];
+
+        if (
+          String(event[3] || '').trim().toUpperCase() === 'DIVIDEND' &&
+          String(event[6] || '').trim().toUpperCase() === 'DIVIDENDS' &&
+          Number(event[7]) === row
+        ) {
+          matchingRows.push(i + 1);
+        }
+      }
+
+      const validEntry = Boolean(symbol && amount > 0);
+
+      if (validEntry || matchingRows.length > 0) {
+        const record = [
+          matchingRows.length
+            ? data[matchingRows[0] - 1][0]
+            : Utilities.getUuid(),
+
+          matchingRows.length
+            ? data[matchingRows[0] - 1][1]
+            : new Date(),
+
+          eventDate,
+          'DIVIDEND',
+          symbol,
+          symbol,
+          'DIVIDENDS',
+          row,
+          0,
+          0,
+          0,
+          validEntry ? amount : 0,
+          0,
+          validEntry ? amount : 0,
+          validEntry ? 'COMPLETED' : 'CANCELLED',
+          'DIVIDEND_ROW_' + row,
+          'Manual dividend entry'
+        ];
+
+        if (matchingRows.length > 0) {
+          systemData.getRange(
+            matchingRows[0], 1, 1, 17
+          ).setValues([record]);
+
+          // Cancel duplicate records without deleting history.
+          for (let i = 1; i < matchingRows.length; i++) {
+            const duplicateRow = matchingRows[i];
+
+            systemData.getRange(duplicateRow, 15)
+              .setValue('CANCELLED');
+
+            systemData.getRange(duplicateRow, 17)
+              .setValue('Duplicate dividend record.');
+          }
+        } else {
+          systemData.appendRow(record);
+        }
+      }
+
+      updateDividendSummary();
+      syncDividendBuyOrders();
+
+    } finally {
+      lock.releaseLock();
+    }
+
+    syncSellReservations();
+    updateToDo();
     return;
   }
 
-  try {
-    const symbol = String(
-      sheet.getRange(row, 1).getValue() || ''
-    ).trim();
-
-    const amount = Number(
-      sheet.getRange(row, 2).getValue()
-    ) || 0;
-
-    const dateCell = sheet.getRange(row, 3);
-
-    if (symbol && amount > 0 && !dateCell.getValue()) {
-      dateCell.setValue(new Date());
-    }
-
-    updateDividendSummary();
-    syncDividendBuyOrders();
-
-  } finally {
-    lock.releaseLock();
-  }
-
-  syncSellReservations();
-  updateToDo();
-  return;
-}
-
+  // STOCKS
   if (sheetName === 'Stocks' && row >= 2 && col === 1) {
     const symbol = String(sheet.getRange(row, 1).getValue() || '')
       .trim().toUpperCase();
@@ -716,11 +793,13 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
 
       const now = new Date();
       const prices = ss.getSheetByName('Daily Prices');
+
       const dateKey = Utilities.formatDate(
         now, 'Asia/Riyadh', 'yyyy-MM-dd'
       );
 
       const data = prices.getDataRange().getValues();
+
       const existingIndex = data.findIndex((item, index) =>
         index > 0 &&
         String(item[1]).trim().toUpperCase() === symbol &&
@@ -740,7 +819,8 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
       ];
 
       if (existingIndex > 0) {
-        prices.getRange(existingIndex + 1, 1, 1, 8).setValues([priceRow]);
+        prices.getRange(existingIndex + 1, 1, 1, 8)
+          .setValues([priceRow]);
       } else {
         prices.appendRow(priceRow);
       }
@@ -757,6 +837,7 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
     return;
   }
 
+  // TRANSACTIONS
   if (sheetName !== 'Transactions' || row < 2 || col > 7) return;
 
   const lock = LockService.getDocumentLock();
@@ -842,6 +923,7 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
         'Transaction error',
         6
       );
+
       return;
     }
 
@@ -853,8 +935,7 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
       throw new Error('Transaction ID missing.');
     }
 
-        processTransactionWithVersion(row);
-
+    processTransactionWithVersion(row);
 
     ss.toast('Transaction processed.', 'Success', 5);
 
@@ -866,6 +947,7 @@ if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
     lock.releaseLock();
   }
 }
+
 
 
 
@@ -1631,33 +1713,47 @@ function getSellCandidates() {
 
 
 
+
 function getSellReservationPlan() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
 
-  if (!systemData) throw new Error('System Data sheet not found.');
+  if (!systemData) {
+    throw new Error('System Data sheet not found.');
+  }
 
   const events = systemData.getDataRange().getValues();
   const candidates = getSellCandidates();
   const dividends = getDividendAmounts();
 
   const realizedLossByTarget = {};
+  const soldSymbolsByTarget = {};
 
+  // قراءة الخسائر المحققة والأسهم التي تم البيع منها
+  // بالفعل لصالح كل سهم توزيعات.
   for (let i = 1; i < events.length; i++) {
     const row = events[i];
     const type = String(row[3] || '').trim().toUpperCase();
     const status = String(row[14] || '').trim().toUpperCase();
 
-    if (type !== 'DIVIDEND_LOSS' || status !== 'COMPLETED') {
-      continue;
+    const target = String(row[5] || '').trim().toUpperCase();
+    const sellSymbol = String(row[4] || '').trim().toUpperCase();
+
+    if (!target || status !== 'COMPLETED') continue;
+
+    if (type === 'DIVIDEND_LOSS') {
+      realizedLossByTarget[target] =
+        (realizedLossByTarget[target] || 0) +
+        (Number(row[13]) || 0);
     }
 
-    const target = String(row[5] || '').trim().toUpperCase();
-    if (!target) continue;
+    if (type === 'DIVIDEND_SELL' && sellSymbol) {
+      if (!soldSymbolsByTarget[target]) {
+        soldSymbolsByTarget[target] = new Set();
+      }
 
-    realizedLossByTarget[target] =
-      (realizedLossByTarget[target] || 0) +
-      (Number(row[13]) || 0);
+      soldSymbolsByTarget[target].add(sellSymbol);
+    }
   }
 
   const availableBySymbol = new Map(
@@ -1696,11 +1792,19 @@ function getSellReservationPlan() {
     if (!orderId || !target) continue;
 
     let remainingBudget = Number(budgetByTarget[target]) || 0;
+
     if (remainingBudget <= 0) continue;
+
+    const alreadySold = soldSymbolsByTarget[target] || new Set();
 
     for (const candidate of candidates) {
       if (remainingBudget <= 0) break;
+
       if (candidate.symbol === target) continue;
+
+      // لا تنشئ أمر بيع جديداً من سهم سبق بيعه
+      // وتخصيص حصيلته لنفس سهم التوزيعات.
+      if (alreadySold.has(candidate.symbol)) continue;
 
       const available = Number(
         availableBySymbol.get(candidate.symbol)
@@ -1726,7 +1830,6 @@ function getSellReservationPlan() {
           quantity * candidate.currentPrice
         );
 
-      // التأكد من عدم تجاوز ميزانية الخسارة بسبب تقريب العمولة.
       while (quantity > 0 && estimatedLoss > remainingBudget) {
         quantity--;
 
@@ -1770,12 +1873,6 @@ function getSellReservationPlan() {
 
   return plan;
 }
-
-
-
-
-
-
 
 function syncSellReservations() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -3170,6 +3267,7 @@ function rebuildSystemData() {
 
     // Preserve dividend and reservation records.
     const preservedTypes = new Set([
+      'DIVIDEND',
       'DIVIDEND_BUY_ORDER',
       'DIVIDEND_BUY',
       'DIVIDEND_SELL',
