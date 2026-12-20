@@ -1,0 +1,4197 @@
+function setupSystem() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss.setSpreadsheetTimeZone('Asia/Riyadh');
+
+  // Create missing sheets
+  function getSheet(name) {
+    let sheet = ss.getSheetByName(name);
+    if (!sheet) sheet = ss.insertSheet(name);
+    return sheet;
+  }
+
+  // Preserve Stocks and Transactions.
+  const stocks = getSheet('Stocks');
+  const transactions = getSheet('Transactions');
+
+  // Rebuild derived sheets only.
+  const resetSheets = [
+    'Daily Prices',
+    'Holdings',
+    'Dividends',
+    'Dashboard',
+    'Update Log',
+    'To Do',
+    'System Data'
+  ];
+
+  resetSheets.forEach(name => {
+    getSheet(name).clear();
+  });
+
+  // Stocks: preserve all existing stock rows.
+  stocks.getRange('A1:D1').setValues([[
+    'Symbol',
+    'Name',
+    'Active',
+    'Dividend Stock'
+  ]]);
+
+  const checkboxRows = Math.max(
+    1,
+    Math.min(999, stocks.getMaxRows() - 1)
+  );
+
+  const checkboxRule = SpreadsheetApp.newDataValidation()
+    .requireCheckbox()
+    .build();
+
+  stocks.getRange(2, 4, checkboxRows, 1)
+    .setDataValidation(checkboxRule);
+
+  // Transactions: preserve all transaction rows.
+  const transactionHeaders = [
+    'Date',
+    'Symbol',
+    'Type',
+    'Quantity',
+    'Price',
+    'Total Amount',
+    'Fees'
+  ];
+
+  transactions.getRange(1, 1, 1, 7)
+    .setValues([transactionHeaders]);
+
+  const transactionRows = Math.max(
+    1000,
+    transactions.getLastRow() + 100
+  );
+
+  if (transactions.getMaxRows() < transactionRows + 1) {
+    transactions.insertRowsAfter(
+      transactions.getMaxRows(),
+      transactionRows + 1 - transactions.getMaxRows()
+    );
+  }
+
+  const symbolRule = SpreadsheetApp.newDataValidation()
+    .requireValueInRange(stocks.getRange('A2:A1000'), true)
+    .setAllowInvalid(false)
+    .build();
+
+  const typeRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(['Buy', 'Sell'], true)
+    .setAllowInvalid(false)
+    .build();
+
+  transactions.getRange(2, 2, transactionRows, 1)
+    .setDataValidation(symbolRule);
+
+  transactions.getRange(2, 3, transactionRows, 1)
+    .setDataValidation(typeRule);
+
+  transactions.getRange(2, 1, transactionRows, 1)
+    .setNumberFormat('dd/MM/yyyy');
+
+  transactions.getRange(2, 4, transactionRows, 4)
+    .setNumberFormat('#,##0.00');
+
+  transactions.getRange('A1:G1').setFontWeight('bold');
+  transactions.setFrozenRows(1);
+  transactions.autoResizeColumns(1, 7);
+
+  // Create remaining sheet headers.
+  getSheet('Daily Prices').getRange('A1:H1').setValues([[
+    'Date', 'Symbol', 'Name', 'Price',
+    'Open', 'High', 'Low', 'Previous Close'
+  ]]);
+
+  getSheet('Holdings').getRange('A1:H1').setValues([[
+    'Symbol', 'Name', 'Quantity', 'Average Buy Price',
+    'Total Cost', 'Current Value', 'Profit / Loss',
+    'Profit / Loss %'
+  ]]);
+
+  getSheet('Dashboard').getRange('A1:K1').setValues([[
+    'Symbol', 'Name', 'Current Price', 'Lowest',
+    'From Lowest %', 'To Highest %', 'Highest',
+    'Highest +5%', 'Highest +10%',
+    'Total Dividends', 'Dividend Payments'
+  ]]);
+
+  getSheet('Update Log').getRange('A1:D1').setValues([[
+    'Date & Time', 'Symbol', 'Status', 'Details'
+  ]]);
+
+  // Preserve existing commission rate.
+  const settings = getSheet('Settings');
+
+  if (settings.getRange('A1').isBlank()) {
+    settings.getRange('A1').setValue('Setting');
+  }
+
+  if (settings.getRange('B1').isBlank()) {
+    settings.getRange('B1').setValue('Value');
+  }
+
+  if (settings.getRange('B2').isBlank()) {
+    settings.getRange('A2').setValue('Commission Rate (Buy/Sell)');
+    settings.getRange('B2').setValue(0.0008);
+  }
+
+  settings.getRange('B2').setNumberFormat('0.00%');
+  settings.getRange('A1:B1').setFontWeight('bold');
+  settings.setFrozenRows(1);
+
+  // Initialize other sheets.
+  setupDividends();
+  setupToDo();
+  setupSystemData();
+
+  // Formatting.
+  formatDailyPrices();
+  formatHoldings();
+  formatDashboard();
+  formatUpdateLog();
+
+  // Recreate triggers.
+  setupSystemTriggers();
+
+  // Recalculate derived pages.
+  updateHoldings();
+  updateDashboard();
+  updateDividendSummary();
+  updateToDo();
+
+  SpreadsheetApp.getUi().alert(
+    'System rebuilt successfully. Stocks and Transactions were preserved.'
+  );
+}
+
+
+function updateDailyPrices() {
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(30000)) {
+    throw new Error('Another price update is already running.');
+  }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const stocksSheet = ss.getSheetByName('Stocks');
+    const pricesSheet = ss.getSheetByName('Daily Prices');
+    const logSheet = ss.getSheetByName('Update Log');
+
+    const timezone = 'Asia/Riyadh';
+    const now = new Date();
+    const day = Utilities.formatDate(now, timezone, 'u');
+
+    const headers = [
+      'Date', 'Symbol', 'Name', 'Price',
+      'Open', 'High', 'Low', 'Previous Close'
+    ];
+
+    pricesSheet.getRange(1, 1, 1, 8).setValues([headers]);
+
+    function getDateKey(value) {
+      if (!value) return '';
+
+      let date;
+
+      if (value instanceof Date) {
+        date = value;
+      } else {
+        const str = String(value).trim();
+        let match = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+
+        if (match) {
+          date = new Date(
+            Number(match[1]),
+            Number(match[2]) - 1,
+            Number(match[3])
+          );
+        } else {
+          match = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+
+          if (match) {
+            const first = Number(match[1]);
+            const second = Number(match[2]);
+            const year = Number(match[3]);
+
+            if (first > 12) {
+              date = new Date(year, second - 1, first);
+            } else {
+              date = new Date(year, first - 1, second);
+            }
+          } else {
+            date = new Date(str);
+          }
+        }
+      }
+
+      if (isNaN(date.getTime())) return '';
+
+      return Utilities.formatDate(date, timezone, 'yyyy-MM-dd');
+    }
+
+    // Remove old duplicates in one batch.
+    // Keep the last occurrence of each Date + Symbol.
+    const lastRow = pricesSheet.getLastRow();
+    let existingData = [];
+
+    if (lastRow > 1) {
+      existingData = pricesSheet
+        .getRange(2, 1, lastRow - 1, 8)
+        .getValues();
+
+      const seen = new Set();
+      const uniqueRows = [];
+
+      for (let i = existingData.length - 1; i >= 0; i--) {
+        const row = existingData[i];
+        const dateKey = getDateKey(row[0]);
+        const symbol = String(row[1] || '').trim().toUpperCase();
+
+        if (!dateKey || !symbol) {
+          if (row.some(value => value !== '' && value !== null)) {
+            uniqueRows.push(row);
+          }
+          continue;
+        }
+
+        const key = dateKey + '_' + symbol;
+
+        if (!seen.has(key)) {
+          seen.add(key);
+          uniqueRows.push(row);
+        }
+      }
+
+      uniqueRows.reverse();
+
+      pricesSheet.getRange(2, 1, lastRow - 1, 8).clearContent();
+
+      if (uniqueRows.length > 0) {
+        pricesSheet.getRange(2, 1, uniqueRows.length, 8)
+          .setValues(uniqueRows);
+      }
+
+      existingData = uniqueRows;
+    }
+
+    // Skip API updates on Friday and Saturday.
+    if (day === '5' || day === '6') {
+      formatDailyPrices();
+      return;
+    }
+
+    const today = Utilities.formatDate(now, timezone, 'yyyy-MM-dd');
+    const todayDate = new Date(today + 'T00:00:00+03:00');
+
+    const stocks = stocksSheet.getDataRange().getValues();
+
+    const activeStocks = stocks.slice(1).filter(row =>
+      row[0] &&
+      (row[2] === true ||
+       String(row[2]).toUpperCase() === 'TRUE')
+    );
+
+    if (activeStocks.length > 90) {
+      throw new Error('Maximum 90 active stocks allowed.');
+    }
+
+    // Build one row location per Date + Symbol.
+    const rowMap = new Map();
+
+    existingData.forEach((row, index) => {
+      const dateKey = getDateKey(row[0]);
+      const symbol = String(row[1] || '').trim().toUpperCase();
+
+      if (dateKey && symbol) {
+        rowMap.set(dateKey + '_' + symbol, index + 2);
+      }
+    });
+
+    activeStocks.forEach(stock => {
+      const symbol = String(stock[0]).trim().toUpperCase();
+
+      try {
+        const url = BASE_URL + '/quote/' +
+          encodeURIComponent(symbol) + '/';
+
+        const response = UrlFetchApp.fetch(url, {
+          method: 'get',
+          headers: { 'X-API-Key': API_KEY },
+          muteHttpExceptions: true
+        });
+
+        if (response.getResponseCode() !== 200) {
+          throw new Error(
+            'API Error: ' + response.getResponseCode()
+          );
+        }
+
+        const result = JSON.parse(response.getContentText());
+        const quote = result.data || result;
+
+        const priceRow = [
+          todayDate,
+          symbol,
+          quote.name || stock[1] || '',
+          Number(quote.price || 0),
+          Number(quote.open || 0),
+          Number(quote.high || 0),
+          Number(quote.low || 0),
+          Number(quote.previous_close || 0)
+        ];
+
+        const key = today + '_' + symbol;
+
+        if (rowMap.has(key)) {
+          pricesSheet.getRange(
+            rowMap.get(key), 1, 1, 8
+          ).setValues([priceRow]);
+        } else {
+          const newRow = pricesSheet.getLastRow() + 1;
+
+          pricesSheet.getRange(newRow, 1, 1, 8)
+            .setValues([priceRow]);
+
+          rowMap.set(key, newRow);
+        }
+
+        logSheet.appendRow([
+          new Date(), symbol, 'Success', 'Price updated'
+        ]);
+
+      } catch (error) {
+        logSheet.appendRow([
+          new Date(), symbol, 'Error', error.message
+        ]);
+      }
+    });
+
+    formatDailyPrices();
+    updateDashboard();
+    updateHoldings();
+    updateDividendSummary();
+    updateToDo();
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+function updateDashboard() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const prices = ss.getSheetByName('Daily Prices');
+  const stocks = ss.getSheetByName('Stocks');
+
+  let sheet = ss.getSheetByName('Dashboard');
+  if (!sheet) sheet = ss.insertSheet('Dashboard');
+
+  const data = prices.getDataRange().getValues();
+  const stockList = stocks.getDataRange().getValues();
+
+  const headers = [
+    'Symbol',
+    'Name',
+    'Current Price',
+    'Lowest',
+    'From Lowest %',
+    'To Highest %',
+    'Highest',
+    'Highest +5%',
+    'Highest +10%'
+  ];
+
+  function getDateValue(value) {
+    if (value instanceof Date) return value.getTime();
+
+    const match = String(value).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+
+    if (match) {
+      return new Date(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3])
+      ).getTime();
+    }
+
+    const parsed = new Date(value).getTime();
+    return isNaN(parsed) ? 0 : parsed;
+  }
+
+  const results = [];
+
+  stockList.slice(1).forEach(stock => {
+    const symbol = String(stock[0] || '').trim();
+    if (!symbol) return;
+
+    const uniqueRecords = new Map();
+
+    data.slice(1).forEach(row => {
+      if (String(row[1]).trim() !== symbol) return;
+
+      const dateValue = getDateValue(row[0]);
+      const price = Number(row[3]);
+      const high = Number(row[5]);
+      const low = Number(row[6]);
+
+      if (!dateValue || price <= 0) return;
+
+      const dateKey = Utilities.formatDate(
+        new Date(dateValue),
+        'Asia/Riyadh',
+        'yyyy-MM-dd'
+      );
+
+      uniqueRecords.set(dateKey, row);
+    });
+
+    const records = Array.from(uniqueRecords.values())
+      .sort((a, b) => getDateValue(b[0]) - getDateValue(a[0]))
+      .slice(0, 30);
+
+    if (!records.length) {
+      results.push([symbol, stock[1], '', '', '', '', '', '', '']);
+      return;
+    }
+
+    const currentPrice = Number(records[0][3]);
+
+    const lows = records
+      .map(row => Number(row[6]))
+      .filter(value => value > 0);
+
+    const highs = records
+      .map(row => Number(row[5]))
+      .filter(value => value > 0);
+
+    const avgLow = lows.length
+      ? lows.reduce((sum, value) => sum + value, 0) / lows.length
+      : 0;
+
+    const avgHigh = highs.length
+      ? highs.reduce((sum, value) => sum + value, 0) / highs.length
+      : 0;
+
+    const fromLowest = avgLow
+      ? ((currentPrice - avgLow) / avgLow) * 100
+      : '';
+
+    const toHighest = avgHigh
+      ? ((avgHigh - currentPrice) / avgHigh) * 100
+      : '';
+
+    results.push([
+      symbol,
+      records[0][2] || stock[1],
+      currentPrice,
+      avgLow || '',
+      fromLowest,
+      toHighest,
+      avgHigh || '',
+      avgHigh ? avgHigh * 1.05 : '',
+      avgHigh ? avgHigh * 1.10 : ''
+    ]);
+  });
+
+  sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), 1), headers.length).clearContent();
+
+  sheet.getRange(1, 1, 1, headers.length)
+    .setValues([headers]);
+
+  if (results.length) {
+    sheet.getRange(2, 1, results.length, headers.length)
+      .setValues(results);
+
+    sheet.getRange(2, 3, results.length, 2)
+      .setNumberFormat('0.00');
+
+    sheet.getRange(2, 5, results.length, 2)
+      .setNumberFormat('0.00"%"');
+
+    sheet.getRange(2, 7, results.length, 3)
+      .setNumberFormat('0.00');
+  }
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, headers.length);
+}
+
+function updateHoldings() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const stocks = ss.getSheetByName('Stocks');
+  const prices = ss.getSheetByName('Daily Prices');
+  let sheet = ss.getSheetByName('Holdings');
+  if (!sheet) sheet = ss.insertSheet('Holdings');
+  if (!stocks || !prices) throw new Error('Required sheet not found.');
+
+  const headers = ['Symbol','Name','Quantity','Average Buy Price','Total Cost','Current Value','Profit / Loss','Profit / Loss %'];
+  const stockData = stocks.getDataRange().getValues();
+  const priceData = prices.getDataRange().getValues();
+  const calculated = getCalculatedHoldings();
+  const latestPrices = new Map();
+
+  for (let i = 1; i < priceData.length; i++) {
+    const row = priceData[i];
+    const symbol = String(row[1] || '').trim().toUpperCase();
+    const date = row[0] instanceof Date ? row[0].getTime() : new Date(row[0]).getTime();
+    const price = Number(row[3]) || 0;
+    if (!symbol || !date || price <= 0) continue;
+    const previous = latestPrices.get(symbol);
+    if (!previous || date >= previous.date) latestPrices.set(symbol, {date, price});
+  }
+
+  const results = [];
+  for (let i = 1; i < stockData.length; i++) {
+    const symbol = String(stockData[i][0] || '').trim().toUpperCase();
+    if (!symbol) continue;
+    const holding = calculated[symbol] || {quantity:0,totalCost:0,averageBuyPrice:0};
+    const quantity = Number(holding.quantity) || 0;
+    const totalCost = Number(holding.totalCost) || 0;
+    const averageBuyPrice = quantity > 0 ? totalCost / quantity : '';
+    const currentPrice = latestPrices.get(symbol)?.price || 0;
+    const currentValue = currentPrice > 0 ? quantity * currentPrice : '';
+    const profitLoss = currentValue === '' ? '' : currentValue - totalCost;
+    const profitLossPercent = totalCost > 0 && profitLoss !== '' ? profitLoss / totalCost * 100 : '';
+    results.push([symbol, stockData[i][1], quantity, averageBuyPrice, totalCost, currentValue, profitLoss, profitLossPercent]);
+  }
+
+  sheet.getRange(1, 1, Math.max(sheet.getMaxRows(), 1), headers.length).clearContent();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  if (results.length) {
+    sheet.getRange(2, 1, results.length, headers.length).setValues(results);
+    sheet.getRange(2, 3, results.length, 5).setNumberFormat('#,##0.00');
+    sheet.getRange(2, 8, results.length, 1).setNumberFormat('0.00"%"');
+  }
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, headers.length);
+}
+function setupDividends() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName('Dividends');
+  if (!sheet) sheet = ss.insertSheet('Dividends');
+
+  const stocks = ss.getSheetByName('Stocks');
+
+  sheet.getRange('A1:C1').setValues([[
+    'Symbol', 'Amount', 'Received Date'
+  ]]);
+
+  // Dropdown للأسهم في Symbol فقط
+  const symbolRule = SpreadsheetApp.newDataValidation()
+    .requireValueInRange(stocks.getRange('A2:A1000'), true)
+    .setAllowInvalid(false)
+    .build();
+
+  sheet.getRange('A2:A1000').setDataValidation(symbolRule);
+
+  // إزالة أي قوائم منسدلة من Amount و Received Date
+  sheet.getRange('B2:C1000').clearDataValidations();
+
+  formatDividends();
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Stock Tracker')
+    .addItem('Refresh Dashboard', 'updateDashboard')
+    .addItem('Refresh Holdings', 'updateHoldings')
+    .addToUi();
+}
+
+
+
+function handleEdit(e) {
+  if (!e || !e.range) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = e.range.getSheet();
+  const sheetName = sheet.getName();
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+
+  if (e.range.getNumRows() !== 1 || e.range.getNumColumns() !== 1) return;
+
+  
+if (sheetName === 'Dividends' && row >= 2 && col <= 2) {
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(10000)) {
+    ss.toast('Another update is running.', 'Please wait', 5);
+    return;
+  }
+
+  try {
+    const symbol = String(
+      sheet.getRange(row, 1).getValue() || ''
+    ).trim();
+
+    const amount = Number(
+      sheet.getRange(row, 2).getValue()
+    ) || 0;
+
+    const dateCell = sheet.getRange(row, 3);
+
+    if (symbol && amount > 0 && !dateCell.getValue()) {
+      dateCell.setValue(new Date());
+    }
+
+    updateDividendSummary();
+    syncDividendBuyOrders();
+
+  } finally {
+    lock.releaseLock();
+  }
+
+  syncSellReservations();
+  updateToDo();
+  return;
+}
+
+  if (sheetName === 'Stocks' && row >= 2 && col === 1) {
+    const symbol = String(sheet.getRange(row, 1).getValue() || '')
+      .trim().toUpperCase();
+
+    if (!symbol) return;
+
+    const lastRow = sheet.getLastRow();
+    const symbols = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+
+    const duplicate = symbols.some((item, index) =>
+      index + 2 !== row &&
+      String(item[0]).trim().toUpperCase() === symbol
+    );
+
+    if (duplicate) {
+      sheet.getRange(row, 1).clearContent();
+      ss.toast('This stock already exists.', 'Duplicate', 5);
+      return;
+    }
+
+    try {
+      const response = UrlFetchApp.fetch(
+        BASE_URL + '/quote/' + encodeURIComponent(symbol) + '/',
+        {
+          method: 'get',
+          headers: { 'X-API-Key': API_KEY },
+          muteHttpExceptions: true
+        }
+      );
+
+      if (response.getResponseCode() !== 200) {
+        throw new Error('API Error: ' + response.getResponseCode());
+      }
+
+      const result = JSON.parse(response.getContentText());
+      const quote = result.data || result;
+
+      if (!quote.name || Number(quote.price) <= 0) {
+        throw new Error('Invalid stock data.');
+      }
+
+      sheet.getRange(row, 1, 1, 3).setValues([[
+        symbol, quote.name, true
+      ]]);
+
+      const now = new Date();
+      const prices = ss.getSheetByName('Daily Prices');
+      const dateKey = Utilities.formatDate(
+        now, 'Asia/Riyadh', 'yyyy-MM-dd'
+      );
+
+      const data = prices.getDataRange().getValues();
+      const existingIndex = data.findIndex((item, index) =>
+        index > 0 &&
+        String(item[1]).trim().toUpperCase() === symbol &&
+        item[0] instanceof Date &&
+        Utilities.formatDate(item[0], 'Asia/Riyadh', 'yyyy-MM-dd') === dateKey
+      );
+
+      const priceRow = [
+        new Date(dateKey + 'T00:00:00+03:00'),
+        symbol,
+        quote.name,
+        Number(quote.price),
+        Number(quote.open || 0),
+        Number(quote.high || 0),
+        Number(quote.low || 0),
+        Number(quote.previous_close || 0)
+      ];
+
+      if (existingIndex > 0) {
+        prices.getRange(existingIndex + 1, 1, 1, 8).setValues([priceRow]);
+      } else {
+        prices.appendRow(priceRow);
+      }
+
+      formatDailyPrices();
+      updateDashboard();
+      updateHoldings();
+      updateToDo();
+
+    } catch (error) {
+      ss.toast(error.message, 'Stock error', 8);
+    }
+
+    return;
+  }
+
+  if (sheetName !== 'Transactions' || row < 2 || col > 7) return;
+
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(10000)) {
+    ss.toast('Another update is running.', 'Please wait', 5);
+    return;
+  }
+
+  try {
+    const values = sheet.getRange(row, 1, 1, 7).getValues()[0];
+
+    const date = values[0];
+    const symbol = String(values[1] || '').trim().toUpperCase();
+    const type = String(values[2] || '').trim().toUpperCase();
+    const quantity = Number(values[3]) || 0;
+    const price = Number(values[4]) || 0;
+    const fees = Number(values[6]) || 0;
+
+    if (!date && !symbol && !type && !quantity && !price && !fees) {
+      sheet.getRange(row, 6).clearContent();
+      return;
+    }
+
+    if (symbol && !['BUY', 'SELL'].includes(type)) {
+      sheet.getRange(row, 6).clearContent();
+      return;
+    }
+
+    if (quantity > 0 && price > 0) {
+      const gross = quantity * price;
+      const actualFees = fees > 0 ? fees : calculateEstimatedFee(gross);
+
+      sheet.getRange(row, 6).setValue(
+        type === 'SELL' ? gross - actualFees : gross + actualFees
+      );
+    } else {
+      sheet.getRange(row, 6).clearContent();
+    }
+
+    if (
+      !(date instanceof Date) ||
+      !symbol ||
+      !['BUY', 'SELL'].includes(type) ||
+      quantity <= 0 ||
+      price <= 0
+    ) {
+      return;
+    }
+
+    const txData = sheet.getDataRange().getValues();
+    const transactionDate = new Date(date);
+    let ownedQty = 0;
+
+    for (let i = 1; i < txData.length; i++) {
+      const otherRow = i + 1;
+      if (otherRow === row) continue;
+
+      const other = txData[i];
+
+      if (String(other[1] || '').trim().toUpperCase() !== symbol) continue;
+      if (!(other[0] instanceof Date)) continue;
+
+      const otherDate = other[0];
+
+      if (
+        otherDate < transactionDate ||
+        (otherDate.getTime() === transactionDate.getTime() && otherRow < row)
+      ) {
+        const otherQty = Number(other[3]) || 0;
+        const otherType = String(other[2] || '').trim().toUpperCase();
+
+        if (otherType === 'BUY') ownedQty += otherQty;
+        if (otherType === 'SELL') ownedQty -= otherQty;
+      }
+    }
+
+    if (type === 'SELL' && quantity > Math.max(0, ownedQty)) {
+      sheet.getRange(row, 4, 1, 3).clearContent();
+
+      ss.toast(
+        'Available shares: ' + Math.max(0, ownedQty),
+        'Transaction error',
+        6
+      );
+      return;
+    }
+
+    setupTransactionIDs();
+
+    const transactionId = sheet.getRange(row, 8).getValue();
+
+    if (!transactionId) {
+      throw new Error('Transaction ID missing.');
+    }
+
+        processTransactionWithVersion(row);
+
+
+    ss.toast('Transaction processed.', 'Success', 5);
+
+  } catch (error) {
+    ss.toast(error.message, 'Transaction error', 8);
+    throw error;
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+
+
+
+function setupTransactions() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  let sheet = ss.getSheetByName('Transactions');
+  if (!sheet) sheet = ss.insertSheet('Transactions');
+
+  const stocks = ss.getSheetByName('Stocks');
+  if (!stocks) throw new Error('Stocks sheet not found.');
+
+  const headers = [
+    'Date',
+    'Symbol',
+    'Type',
+    'Quantity',
+    'Price',
+    'Total Amount',
+    'Fees'
+  ];
+
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+
+  const rows = Math.max(sheet.getMaxRows() - 1, 1);
+
+  const symbolRule = SpreadsheetApp.newDataValidation()
+    .requireValueInRange(stocks.getRange('A2:A1000'), true)
+    .setAllowInvalid(false)
+    .build();
+
+  const typeRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(['Buy', 'Sell'], true)
+    .setAllowInvalid(false)
+    .build();
+
+  sheet.getRange(2, 2, rows, 1).setDataValidation(symbolRule);
+  sheet.getRange(2, 3, rows, 1).setDataValidation(typeRule);
+
+  sheet.getRange(2, 1, rows, 1).setNumberFormat('dd/MM/yyyy');
+  sheet.getRange(2, 4, rows, 4).setNumberFormat('#,##0.00');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, headers.length);
+}
+
+
+
+function validateSellQuantity(e) {
+  if (!e || !e.range) return;
+
+  const sheet = e.range.getSheet();
+  if (sheet.getName() !== 'Transactions') return;
+
+  const row = e.range.getRow();
+  if (row < 2) return;
+
+  const type = sheet.getRange(row, 3).getValue();
+  if (type !== 'Sell') return;
+
+  const symbol = String(sheet.getRange(row, 2).getValue()).trim();
+  const sellQty = Number(sheet.getRange(row, 4).getValue());
+
+  if (!symbol || !sellQty) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = sheet.getDataRange().getValues();
+
+  let ownedQty = 0;
+
+  transactions.slice(1).forEach((record, index) => {
+    if (index + 2 === row) return;
+    if (String(record[1]).trim() !== symbol) return;
+
+    const qty = Number(record[3]) || 0;
+
+    if (record[2] === 'Buy') ownedQty += qty;
+    if (record[2] === 'Sell') ownedQty -= qty;
+  });
+
+  if (sellQty > ownedQty) {
+    SpreadsheetApp.getUi().alert(
+      'Sell quantity exceeds your available shares: ' + ownedQty
+    );
+    sheet.getRange(row, 4).clearContent();
+  }
+}
+
+function formatTransactions() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Transactions');
+
+  if (!sheet) return;
+
+  sheet.getRange('A2:A1000')
+    .setNumberFormat('dd-mmm-yyyy');
+
+  sheet.getRange('D2:G1000')
+    .setNumberFormat('#,##0.00');
+
+  sheet.getRange('A1:G1')
+    .setFontWeight('bold');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 7);
+}
+
+function formatDashboard() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Dashboard');
+
+  if (!sheet) return;
+
+  sheet.getRange('A1:I1')
+    .setFontWeight('bold');
+
+  sheet.getRange('C2:D1000')
+    .setNumberFormat('#,##0.00');
+
+  sheet.getRange('E2:F1000')
+    .setNumberFormat('0.00"%"');
+
+  sheet.getRange('G2:I1000')
+    .setNumberFormat('#,##0.00');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 9);
+}
+
+function formatHoldings() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Holdings');
+
+  if (!sheet) return;
+
+  sheet.getRange('A1:H1')
+    .setFontWeight('bold');
+
+  sheet.getRange('C2:G1000')
+    .setNumberFormat('#,##0.00');
+
+  sheet.getRange('H2:H1000')
+    .setNumberFormat('0.00"%"');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 8);
+}
+
+function formatDailyPrices() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Daily Prices');
+
+  if (!sheet) return;
+
+  sheet.getRange('A1:H1')
+    .setFontWeight('bold');
+
+  sheet.getRange('A2:A10000')
+    .setNumberFormat('dd-mmm-yyyy');
+
+  sheet.getRange('D2:H10000')
+    .setNumberFormat('#,##0.00');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 8);
+}
+
+function formatUpdateLog() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Update Log');
+
+  if (!sheet) return;
+
+  sheet.getRange('A1:Z1')
+    .setFontWeight('bold');
+
+  sheet.getRange('A2:A10000')
+    .setNumberFormat('dd-mmm-yyyy hh:mm:ss AM/PM');
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, sheet.getLastColumn());
+}
+
+function formatDividends() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Dividends');
+  if (!sheet) return;
+  sheet.getRange('A1:C1').setFontWeight('bold');
+  sheet.getRange('B2:B1000').setNumberFormat('#,##0.00');
+  sheet.getRange('C2:C1000').setNumberFormat('yyyy-mm-dd hh:mm');
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 3);
+}
+
+function updateDividendSummary() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dashboard = ss.getSheetByName('Dashboard');
+  const dividends = ss.getSheetByName('Dividends');
+
+  if (!dashboard || !dividends) return;
+
+  dashboard.getRange('J1:K1').setValues([[
+    'Total Dividends',
+    'Dividend Payments'
+  ]]);
+
+  const data = dividends.getDataRange().getValues();
+  const summary = new Map();
+
+  data.slice(1).forEach(row => {
+    const symbol = String(row[0] || '').trim().toUpperCase();
+    const amount = Number(row[1]) || 0;
+
+    if (!symbol || amount <= 0) return;
+
+    if (!summary.has(symbol)) {
+      summary.set(symbol, { total: 0, count: 0 });
+    }
+
+    const item = summary.get(symbol);
+    item.total += amount;
+    item.count++;
+  });
+
+  const lastRow = dashboard.getLastRow();
+  if (lastRow < 2) return;
+
+  const symbols = dashboard.getRange(2, 1, lastRow - 1, 1)
+    .getValues();
+
+  const output = symbols.map(row => {
+    const symbol = String(row[0] || '').trim().toUpperCase();
+    const item = summary.get(symbol);
+
+    return item ? [item.total, item.count] : [0, 0];
+  });
+
+  dashboard.getRange(2, 10, output.length, 2)
+    .setValues(output);
+
+  dashboard.getRange(2, 10, output.length, 1)
+    .setNumberFormat('#,##0.00');
+
+  dashboard.getRange(2, 11, output.length, 1)
+    .setNumberFormat('0');
+
+  dashboard.autoResizeColumns(10, 2);
+}
+
+
+function onDividendSheetEdit(e) {
+  if (!e || !e.range) return;
+
+  const sheet = e.range.getSheet();
+
+  if (sheet.getName() !== 'Dividends') return;
+  if (e.range.getRow() < 2) return;
+
+  recordDividendDate(e);
+  updateDividendSummary();
+}
+
+
+function setupDividendEditTrigger() {
+  setupSystemTriggers();
+}
+
+function validateDividendInputs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Dividends');
+
+  if (!sheet) return;
+
+  const positiveRule = SpreadsheetApp.newDataValidation()
+    .requireNumberGreaterThan(0)
+    .setAllowInvalid(false)
+    .setHelpText('Enter an amount greater than zero.')
+    .build();
+
+  sheet.getRange('B2:B1000').setDataValidation(positiveRule);
+}
+
+function validateDividendDates() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Dividends');
+
+  if (!sheet) return;
+
+  sheet.getRange('A2:A1000').clearDataValidations();
+
+  sheet.getRange('C2:C1000')
+    .setNumberFormat('yyyy-mm-dd hh:mm');
+}
+
+
+function updateDividendTotals() {
+  updateDividendSummary();
+}
+
+
+function refreshDashboard() {
+  updateDashboard();
+  updateHoldings();
+
+  formatDashboard();
+  formatHoldings();
+  formatDailyPrices();
+  formatTransactions();
+}
+
+function checkDailyPriceDuplicates() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Daily Prices');
+
+  if (!sheet) return;
+
+  const data = sheet.getDataRange().getValues();
+  const seen = new Set();
+  const duplicates = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const date = data[i][0] instanceof Date
+      ? Utilities.formatDate(
+          data[i][0],
+          'Asia/Riyadh',
+          'yyyy-MM-dd'
+        )
+      : String(data[i][0]).trim().substring(0, 10);
+
+    const symbol = String(data[i][1]).trim();
+    const key = date + '_' + symbol;
+
+    if (seen.has(key)) {
+      duplicates.push(i + 1);
+    } else {
+      seen.add(key);
+    }
+  }
+
+  SpreadsheetApp.getUi().alert(
+    duplicates.length
+      ? 'Found ' + duplicates.length + ' duplicate rows: ' + duplicates.join(', ')
+      : 'No duplicate records found.'
+  );
+}
+
+function setupEditTrigger() {
+  setupSystemTriggers();
+}
+
+function setupSystemTriggers() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const handlersToReplace = new Set([
+    'updateDailyPrices',
+    'handleEdit',
+    'onDividendSheetEdit',
+    'recordDividendDate',
+    'handleTransactionChange'
+  ]);
+
+  ScriptApp.getProjectTriggers().forEach(trigger => {
+    if (handlersToReplace.has(trigger.getHandlerFunction())) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+
+  ScriptApp.newTrigger('updateDailyPrices')
+    .timeBased()
+    .everyDays(1)
+    .atHour(17)
+    .inTimezone('Asia/Riyadh')
+    .create();
+
+  ScriptApp.newTrigger('handleEdit')
+    .forSpreadsheet(ss)
+    .onEdit()
+    .create();
+
+  
+}
+
+function setupToDo() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName('To Do');
+  if (!sheet) sheet = ss.insertSheet('To Do');
+  if (sheet.getRange('A1').isBlank()) sheet.getRange('A1').setValue('SELL ORDERS');
+  if (sheet.getRange('A2').isBlank()) sheet.getRange('A2:G2').setValues([['Symbol', 'Name', 'Quantity', 'Current Price', 'Average High', 'High +5%', 'High +10%']]);
+  if (sheet.getRange('I1').isBlank()) sheet.getRange('I1').setValue('BUY ORDERS');
+  if (sheet.getRange('I2').isBlank()) sheet.getRange('I2:M2').setValues([['Symbol', 'Name', 'Quantity', 'Current Price', 'Average Low']]);
+  sheet.getRange('A1:G2').setFontWeight('bold');
+  sheet.getRange('I1:M2').setFontWeight('bold');
+  sheet.setFrozenRows(2);
+  sheet.autoResizeColumns(1, 13);
+}
+
+
+function updateToDo() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const systemData = ss.getSheetByName('System Data');
+  const todo = ss.getSheetByName('To Do');
+
+  if (!systemData || !todo) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const events = systemData.getDataRange().getValues();
+  const sellOrders = new Map();
+  const buyOrders = new Map();
+
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
+
+    const eventType = String(row[3] || '').trim().toUpperCase();
+    const symbol = String(row[4] || '').trim().toUpperCase();
+    const status = String(row[14] || '').trim().toUpperCase();
+    const remainingQty = Number(row[10]) || 0;
+
+    if (
+      remainingQty <= 0 ||
+      !['PENDING', 'PARTIAL'].includes(status) ||
+      !symbol
+    ) continue;
+
+    if (eventType === 'SELL_RESERVATION') {
+      sellOrders.set(
+        symbol,
+        (sellOrders.get(symbol) || 0) + remainingQty
+      );
+
+    } else if (
+      eventType === 'REBUY_RESERVATION' ||
+      eventType === 'DIVIDEND_BUY_ORDER'
+    ) {
+      buyOrders.set(
+        symbol,
+        (buyOrders.get(symbol) || 0) + remainingQty
+      );
+    }
+  }
+
+  const sellRows = [];
+
+  for (const [symbol, quantity] of sellOrders) {
+    const stats = getDailyPriceStats(symbol);
+
+    sellRows.push([
+      symbol,
+      getStockName(symbol),
+      quantity,
+      stats.currentPrice,
+      stats.averageHigh,
+      stats.averageHigh * 1.05,
+      stats.averageHigh * 1.10
+    ]);
+  }
+
+  const buyRows = [];
+
+  for (const [symbol, quantity] of buyOrders) {
+    const stats = getDailyPriceStats(symbol);
+
+    buyRows.push([
+      symbol,
+      getStockName(symbol),
+      quantity,
+      stats.currentPrice,
+      stats.averageLow
+    ]);
+  }
+
+  setupToDo();
+
+  if (todo.getMaxRows() < 3) {
+    todo.insertRowsAfter(
+      todo.getMaxRows(),
+      3 - todo.getMaxRows()
+    );
+  }
+
+  const clearRows = Math.max(todo.getMaxRows() - 2, 1);
+
+  todo.getRange(3, 1, clearRows, 7).clearContent();
+  todo.getRange(3, 9, clearRows, 5).clearContent();
+
+  if (sellRows.length > 0) {
+    todo.getRange(3, 1, sellRows.length, 7).setValues(sellRows);
+  }
+
+  if (buyRows.length > 0) {
+    todo.getRange(3, 9, buyRows.length, 5).setValues(buyRows);
+  }
+
+  todo.getRange('A3:A1000').setNumberFormat('0');
+  todo.getRange('I3:I1000').setNumberFormat('0');
+  todo.getRange('C3:G1000').setNumberFormat('#,##0.00');
+  todo.getRange('K3:M1000').setNumberFormat('#,##0.00');
+}
+
+function setupSettings() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  let sheet = ss.getSheetByName('Settings');
+  if (!sheet) sheet = ss.insertSheet('Settings');
+
+  sheet.getRange('A1:B2').setValues([
+    ['Setting', 'Value'],
+    ['Commission Rate (Buy/Sell)', 0.0006]
+  ]);
+
+  sheet.getRange('B2').setNumberFormat('0.000%');
+  sheet.getRange('A1:B1').setFontWeight('bold');
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 2);
+}
+
+function setupDividendStocks() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Stocks');
+
+  if (!sheet) throw new Error('Stocks sheet not found.');
+
+  sheet.getRange('D1').setValue('Dividend Stock');
+  sheet.getRange('D2:D1000').insertCheckboxes();
+
+  sheet.getRange('D1').setFontWeight('bold');
+  sheet.autoResizeColumn(4);
+}
+
+function setupSystemData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName('System Data');
+  if (!sheet) sheet = ss.insertSheet('System Data');
+  const headers = ['Record ID','Created At','Event Date','Event Type','Symbol','Target Symbol','Source Type','Source Row','Original Quantity','Allocated Quantity','Remaining Quantity','Gross Amount','Fees','Net Amount','Status','Linked Record','Notes'];
+  if (sheet.getLastRow() === 0) sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sheet.getRange('A1:Q1').setFontWeight('bold');
+  sheet.setFrozenRows(1);
+  sheet.hideSheet();
+}
+
+function calculateEstimatedFee(amount) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const settings = ss.getSheetByName('Settings');
+
+  if (!settings) {
+    throw new Error('Settings sheet not found.');
+  }
+
+  const rate = Number(settings.getRange('B2').getValue()) || 0;
+  const value = Number(amount) || 0;
+
+  if (value <= 0 || rate <= 0) return 0;
+
+  return Math.ceil((value * rate - 0.000000001) * 100) / 100;
+}
+
+function getDailyPriceStats(symbol) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Daily Prices');
+
+  if (!sheet) throw new Error('Daily Prices sheet not found.');
+
+  const data = sheet.getDataRange().getValues();
+  const records = new Map();
+  const targetSymbol = String(symbol).trim().toUpperCase();
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+
+    if (String(row[1]).trim().toUpperCase() !== targetSymbol) continue;
+
+    const date = row[0] instanceof Date
+      ? row[0]
+      : new Date(row[0]);
+
+    if (isNaN(date.getTime())) continue;
+
+    const high = Number(row[5]) || 0;
+    const low = Number(row[6]) || 0;
+    const price = Number(row[3]) || 0;
+
+    const key = Utilities.formatDate(
+      date,
+      ss.getSpreadsheetTimeZone(),
+      'yyyy-MM-dd'
+    );
+
+    records.set(key, { date, high, low, price });
+  }
+
+  const latest = Array.from(records.values())
+    .sort((a, b) => b.date - a.date)
+    .slice(0, 30);
+
+  if (!latest.length) {
+    return { currentPrice: 0, averageHigh: 0, averageLow: 0 };
+  }
+
+  const validHighs = latest.filter(r => r.high > 0);
+  const validLows = latest.filter(r => r.low > 0);
+
+  return {
+    currentPrice: latest[0].price,
+    averageHigh: validHighs.length
+      ? validHighs.reduce((sum, r) => sum + r.high, 0) / validHighs.length
+      : 0,
+    averageLow: validLows.length
+      ? validLows.reduce((sum, r) => sum + r.low, 0) / validLows.length
+      : 0
+  };
+}
+
+
+function getAvailableShares(symbol) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!transactions || !systemData) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const targetSymbol = String(symbol || '').trim().toUpperCase();
+
+  const transactionData = transactions.getDataRange().getValues();
+  const systemDataValues = systemData.getDataRange().getValues();
+
+  let quantity = 0;
+
+  for (let i = 1; i < transactionData.length; i++) {
+    const row = transactionData[i];
+    const rowSymbol = String(row[1] || '').trim().toUpperCase();
+
+    if (rowSymbol !== targetSymbol) continue;
+
+    const type = String(row[2] || '').trim().toLowerCase();
+    const qty = Number(row[3]) || 0;
+
+    if (type === 'buy') quantity += qty;
+    if (type === 'sell') quantity -= qty;
+  }
+
+  let reserved = 0;
+
+  for (let i = 1; i < systemDataValues.length; i++) {
+    const row = systemDataValues[i];
+
+    const eventType = String(row[3] || '').trim().toUpperCase();
+    const stockSymbol = String(row[4] || '').trim().toUpperCase();
+    const status = String(row[14] || '').trim().toUpperCase();
+    const remaining = Number(row[10]) || 0;
+
+    if (
+      eventType === 'SELL_RESERVATION' &&
+      stockSymbol === targetSymbol &&
+      ['PENDING', 'PARTIAL'].includes(status)
+    ) {
+      reserved += remaining;
+    }
+  }
+
+  return Math.max(0, quantity - reserved);
+}
+
+
+
+function getSellCandidates() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const stocksSheet = ss.getSheetByName('Stocks');
+  const holdingsSheet = ss.getSheetByName('Holdings');
+
+  if (!stocksSheet || !holdingsSheet) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const stocks = stocksSheet.getDataRange().getValues();
+  const holdings = holdingsSheet.getDataRange().getValues();
+
+  const holdingsMap = new Map();
+
+  for (let i = 1; i < holdings.length; i++) {
+    const row = holdings[i];
+    const symbol = String(row[0] || '').trim().toUpperCase();
+
+    if (!symbol) continue;
+
+    holdingsMap.set(symbol, {
+      name: row[1],
+      quantity: Number(row[2]) || 0,
+      averageBuyPrice: Number(row[3]) || 0
+    });
+  }
+
+  const candidates = [];
+
+  for (let i = 1; i < stocks.length; i++) {
+    const row = stocks[i];
+    const symbol = String(row[0] || '').trim().toUpperCase();
+
+    if (!symbol || row[3] === true || String(row[3]).toUpperCase() === 'TRUE') continue;
+
+    const holding = holdingsMap.get(symbol);
+    if (!holding || holding.quantity <= 0) continue;
+
+    const available = getAvailableShares(symbol);
+    if (available <= 0) continue;
+
+    const stats = getDailyPriceStats(symbol);
+
+    if (
+      stats.currentPrice <= 0 ||
+      holding.averageBuyPrice <= 0 ||
+      stats.currentPrice >= holding.averageBuyPrice
+    ) continue;
+
+    candidates.push({
+      symbol: symbol,
+      name: holding.name,
+      quantity: Math.min(available, holding.quantity),
+      currentPrice: stats.currentPrice,
+      averageBuyPrice: holding.averageBuyPrice,
+      averageHigh: stats.averageHigh,
+      averageLow: stats.averageLow,
+      lossPercent:
+        (holding.averageBuyPrice - stats.currentPrice) /
+        holding.averageBuyPrice
+    });
+  }
+
+  return candidates.sort((a, b) => a.lossPercent - b.lossPercent);
+}
+
+
+
+
+
+function getSellReservationPlan() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!systemData) {
+    throw new Error('System Data sheet not found.');
+  }
+
+  const events = systemData.getDataRange().getValues();
+  const candidates = getSellCandidates();
+
+  const availableBySymbol = new Map(
+    candidates.map(item => [item.symbol, item.quantity])
+  );
+
+  // اكتشاف الحجوزات النشطة سواء كانت مرتبطة بمعرف الأمر
+  // أو كانت من السجلات القديمة التي لا تحتوي على رابط.
+  const ordersWithReservations = new Set();
+  const targetsWithReservations = new Set();
+
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
+
+    if (
+      String(row[3] || '').trim().toUpperCase() !== 'SELL_RESERVATION' ||
+      !['PENDING', 'PARTIAL'].includes(
+        String(row[14] || '').trim().toUpperCase()
+      ) ||
+      (Number(row[10]) || 0) <= 0
+    ) {
+      continue;
+    }
+
+    const orderId = String(row[15] || '').trim();
+    const targetSymbol = String(row[5] || '').trim().toUpperCase();
+
+    if (orderId) {
+      ordersWithReservations.add(orderId);
+    }
+
+    if (targetSymbol) {
+      targetsWithReservations.add(targetSymbol);
+    }
+  }
+
+  const plan = [];
+
+  // معالجة أوامر التوزيعات من الأقدم إلى الأحدث.
+  for (let i = 1; i < events.length; i++) {
+    const order = events[i];
+
+    if (
+      String(order[3] || '').trim().toUpperCase() !==
+        'DIVIDEND_BUY_ORDER' ||
+      !['PENDING', 'PARTIAL'].includes(
+        String(order[14] || '').trim().toUpperCase()
+      ) ||
+      (Number(order[10]) || 0) <= 0
+    ) {
+      continue;
+    }
+
+    const orderId = String(order[0] || '').trim();
+    const targetSymbol = String(order[4] || '').trim().toUpperCase();
+
+    if (
+      !orderId ||
+      !targetSymbol ||
+      ordersWithReservations.has(orderId) ||
+      targetsWithReservations.has(targetSymbol)
+    ) {
+      continue;
+    }
+
+    let remainingBudget = Number(order[13]) || 0;
+
+    if (remainingBudget <= 0) continue;
+
+    for (const candidate of candidates) {
+      if (remainingBudget <= 0) break;
+
+      if (
+        candidate.symbol === targetSymbol ||
+        candidate.averageBuyPrice <= 0
+      ) {
+        continue;
+      }
+
+      const available =
+        availableBySymbol.get(candidate.symbol) || 0;
+
+      if (available <= 0) continue;
+
+      if (candidate.averageBuyPrice > remainingBudget) continue;
+
+      const quantity = Math.min(
+        available,
+        Math.floor(remainingBudget / candidate.averageBuyPrice)
+      );
+
+      if (quantity < 1) continue;
+
+      const estimatedCost =
+        quantity * candidate.averageBuyPrice;
+
+      plan.push({
+        orderId: orderId,
+        sellSymbol: candidate.symbol,
+        targetSymbol: targetSymbol,
+        quantity: quantity,
+        estimatedCost: estimatedCost,
+        estimatedProceeds:
+          quantity * candidate.currentPrice
+      });
+
+      remainingBudget -= estimatedCost;
+
+      availableBySymbol.set(
+        candidate.symbol,
+        available - quantity
+      );
+    }
+  }
+
+  return plan;
+}
+
+
+
+
+function syncSellReservations() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('System Data');
+
+  if (!sheet) {
+    throw new Error('System Data sheet not found.');
+  }
+
+  const events = sheet.getDataRange().getValues();
+  const existingReservations = new Map();
+  const releasedRows = [];
+  let changed = 0;
+
+  // Save active linked reservations before temporarily releasing them.
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
+
+    if (
+      String(row[3] || '').trim().toUpperCase() !==
+      'SELL_RESERVATION'
+    ) continue;
+
+    const status = String(row[14] || '').trim().toUpperCase();
+
+    if (!['PENDING', 'PARTIAL'].includes(status)) continue;
+
+    const orderId = String(row[15] || '').trim();
+
+    if (!orderId) continue;
+
+    const sellSymbol = String(row[4] || '').trim().toUpperCase();
+    const key = orderId + '|' + sellSymbol;
+    const rowNumber = i + 1;
+
+    if (!existingReservations.has(key)) {
+      existingReservations.set(key, []);
+    }
+
+    existingReservations.get(key).push({
+      rowNumber: rowNumber,
+      allocated: Number(row[9]) || 0,
+      gross: Number(row[11]) || 0,
+      fees: Number(row[12]) || 0,
+      net: Number(row[13]) || 0
+    });
+
+    releasedRows.push({
+      rowNumber: rowNumber,
+      remaining: row[10],
+      status: row[14],
+      notes: row[16]
+    });
+  }
+
+  // Temporarily release linked reservations.
+  for (const item of releasedRows) {
+    sheet.getRange(item.rowNumber, 11).setValue(0);
+    sheet.getRange(item.rowNumber, 15).setValue('CANCELLED');
+    sheet.getRange(item.rowNumber, 17).setValue(
+      'Temporarily released for recalculation.'
+    );
+  }
+
+  let plan;
+
+  try {
+    plan = getSellReservationPlan();
+  } catch (error) {
+    // Restore original reservations if recalculation fails.
+    for (const item of releasedRows) {
+      sheet.getRange(item.rowNumber, 11).setValue(item.remaining);
+      sheet.getRange(item.rowNumber, 15).setValue(item.status);
+      sheet.getRange(item.rowNumber, 17).setValue(item.notes);
+    }
+
+    throw error;
+  }
+
+  const plannedKeys = new Set();
+  const newRows = [];
+  const now = new Date();
+
+  for (const item of plan) {
+    const key = item.orderId + '|' + item.sellSymbol;
+
+    if (plannedKeys.has(key)) continue;
+    plannedKeys.add(key);
+
+    const oldRows = existingReservations.get(key) || [];
+
+    const totalAllocated = oldRows.reduce(
+      (sum, old) => sum + old.allocated, 0
+    );
+
+    const totalGross = oldRows.reduce(
+      (sum, old) => sum + old.gross, 0
+    );
+
+    const totalFees = oldRows.reduce(
+      (sum, old) => sum + old.fees, 0
+    );
+
+    const totalNet = oldRows.reduce(
+      (sum, old) => sum + old.net, 0
+    );
+
+    const remaining = item.quantity;
+
+    if (oldRows.length > 0) {
+      const mainRow = oldRows[0].rowNumber;
+
+      sheet.getRange(mainRow, 9, 1, 7).setValues([[
+        totalAllocated + remaining,
+        totalAllocated,
+        remaining,
+        totalGross,
+        totalFees,
+        totalNet,
+        remaining > 0
+          ? (totalAllocated > 0 ? 'PARTIAL' : 'PENDING')
+          : 'COMPLETED'
+      ]]);
+
+      sheet.getRange(mainRow, 16).setValue(item.orderId);
+      sheet.getRange(mainRow, 17).setValue(
+        'Rebalanced. Estimated cost: ' +
+        item.estimatedCost.toFixed(2) +
+        '; estimated net proceeds: ' +
+        item.estimatedProceeds.toFixed(2)
+      );
+
+      // Cancel duplicate rows without deleting their history.
+      for (let i = 1; i < oldRows.length; i++) {
+        const duplicateRow = oldRows[i].rowNumber;
+
+        sheet.getRange(duplicateRow, 11).setValue(0);
+        sheet.getRange(duplicateRow, 15).setValue('CANCELLED');
+        sheet.getRange(duplicateRow, 17).setValue(
+          'Cancelled: duplicate reservation consolidated.'
+        );
+      }
+
+      changed++;
+    } else {
+      newRows.push([
+        Utilities.getUuid(),
+        now,
+        now,
+        'SELL_RESERVATION',
+        item.sellSymbol,
+        item.targetSymbol,
+        'AUTO',
+        '',
+        remaining,
+        0,
+        remaining,
+        0,
+        0,
+        0,
+        'PENDING',
+        item.orderId,
+        'Estimated cost: ' +
+          item.estimatedCost.toFixed(2) +
+          '; estimated net proceeds: ' +
+          item.estimatedProceeds.toFixed(2)
+      ]);
+
+      changed++;
+    }
+  }
+
+  // Cancel reservations that are no longer required.
+  for (const [key, oldRows] of existingReservations.entries()) {
+    if (plannedKeys.has(key)) continue;
+
+    for (const old of oldRows) {
+      sheet.getRange(old.rowNumber, 11).setValue(0);
+      sheet.getRange(old.rowNumber, 15).setValue('CANCELLED');
+      sheet.getRange(old.rowNumber, 17).setValue(
+        'Cancelled: no longer required by recalculated plan.'
+      );
+
+      changed++;
+    }
+  }
+
+  if (newRows.length > 0) {
+    sheet.getRange(
+      sheet.getLastRow() + 1,
+      1,
+      newRows.length,
+      17
+    ).setValues(newRows);
+  }
+
+  return changed;
+}
+
+
+
+
+
+function syncDividendBuyOrders() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const systemData = ss.getSheetByName('System Data');
+  const settings = ss.getSheetByName('Settings');
+
+  if (!systemData || !settings) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const events = systemData.getDataRange().getValues();
+  const dividendAmounts = getDividendAmounts();
+  const dividendStocks = getDividendStockSymbols();
+  const feeRate = Number(settings.getRange('B2').getValue()) || 0;
+
+  const spentBySymbol = {};
+  const saleProceedsBySymbol = {};
+  const activeOrders = new Map();
+
+  // Calculate executed purchases and sale proceeds.
+  for (let i = 1; i < events.length; i++) {
+    const event = events[i];
+    const type = String(event[3] || '').trim().toUpperCase();
+    const targetSymbol = String(event[5] || '').trim().toUpperCase();
+    const status = String(event[14] || '').trim().toUpperCase();
+
+    if (!targetSymbol || status === 'CANCELLED') continue;
+
+    if (type === 'DIVIDEND_BUY') {
+      spentBySymbol[targetSymbol] =
+        (spentBySymbol[targetSymbol] || 0) +
+        (Number(event[13]) || 0);
+    }
+
+    if (type === 'DIVIDEND_SELL') {
+      saleProceedsBySymbol[targetSymbol] =
+        (saleProceedsBySymbol[targetSymbol] || 0) +
+        (Number(event[13]) || 0);
+    }
+  }
+
+  // Collect active orders.
+  for (let i = 1; i < events.length; i++) {
+    const event = events[i];
+
+    if (
+      String(event[3] || '').trim().toUpperCase() !==
+        'DIVIDEND_BUY_ORDER' ||
+      !['PENDING', 'PARTIAL'].includes(
+        String(event[14] || '').trim().toUpperCase()
+      )
+    ) continue;
+
+    const symbol = String(event[4] || '').trim().toUpperCase();
+    if (!symbol) continue;
+
+    if (!activeOrders.has(symbol)) {
+      activeOrders.set(symbol, []);
+    }
+
+    activeOrders.get(symbol).push({
+      rowNumber: i + 1,
+      allocated: Number(event[9]) || 0
+    });
+  }
+
+  const symbols = new Set([
+    ...Object.keys(dividendAmounts),
+    ...Object.keys(saleProceedsBySymbol),
+    ...activeOrders.keys()
+  ]);
+
+  let changed = 0;
+
+  for (const symbol of symbols) {
+    const orders = activeOrders.get(symbol) || [];
+
+    const totalAllocated = orders.reduce(
+      (sum, order) => sum + order.allocated,
+      0
+    );
+
+    // Available cash = dividends + sale proceeds - executed purchases.
+    const actualBalance = Math.max(
+      0,
+      (Number(dividendAmounts[symbol]) || 0) +
+      (Number(saleProceedsBySymbol[symbol]) || 0) -
+      (Number(spentBySymbol[symbol]) || 0)
+    );
+
+    if (!dividendStocks.has(symbol)) {
+      for (const order of orders) {
+        const row = order.rowNumber;
+
+        systemData.getRange(row, 11).setValue(0);
+        systemData.getRange(row, 14).setValue(0);
+        systemData.getRange(row, 15).setValue('CANCELLED');
+        systemData.getRange(row, 17).setValue(
+          'Cancelled: stock is no longer marked as dividend stock.'
+        );
+
+        changed++;
+      }
+      continue;
+    }
+
+    // Do not cancel orders if price retrieval temporarily fails.
+    const stats = getDailyPriceStats(symbol);
+    const price = Number(stats && stats.currentPrice) || 0;
+
+    if (price <= 0) continue;
+
+    const unitCost = price * (1 + feeRate);
+    const remainingQuantity = Math.floor(actualBalance / unitCost);
+    const reserve = remainingQuantity * unitCost;
+
+    if (orders.length > 0) {
+      const mainOrder = orders[0];
+      const row = mainOrder.rowNumber;
+
+      if (remainingQuantity > 0) {
+        systemData.getRange(row, 9).setValue(
+          totalAllocated + remainingQuantity
+        );
+
+        systemData.getRange(row, 11).setValue(remainingQuantity);
+        systemData.getRange(row, 14).setValue(reserve);
+        systemData.getRange(row, 15).setValue(
+          totalAllocated > 0 ? 'PARTIAL' : 'PENDING'
+        );
+        systemData.getRange(row, 17).setValue(
+          'Reconciled balance: ' + reserve.toFixed(2)
+        );
+      } else {
+        systemData.getRange(row, 9).setValue(totalAllocated);
+        systemData.getRange(row, 11).setValue(0);
+        systemData.getRange(row, 14).setValue(0);
+        systemData.getRange(row, 15).setValue('CANCELLED');
+        systemData.getRange(row, 17).setValue(
+          totalAllocated > 0
+            ? 'Remaining order cancelled; executed purchases preserved.'
+            : 'Insufficient balance for one share.'
+        );
+      }
+
+      // Cancel duplicate orders without losing their executed quantities.
+      for (let i = 1; i < orders.length; i++) {
+        const duplicateRow = orders[i].rowNumber;
+
+        systemData.getRange(duplicateRow, 11).setValue(0);
+        systemData.getRange(duplicateRow, 14).setValue(0);
+        systemData.getRange(duplicateRow, 15).setValue('CANCELLED');
+        systemData.getRange(duplicateRow, 17).setValue(
+          'Cancelled: duplicate order consolidated.'
+        );
+
+        changed++;
+      }
+
+      changed++;
+      continue;
+    }
+
+    if (remainingQuantity < 1) continue;
+
+    const now = new Date();
+
+    systemData.appendRow([
+      Utilities.getUuid(),
+      now,
+      now,
+      'DIVIDEND_BUY_ORDER',
+      symbol,
+      symbol,
+      'AUTO',
+      '',
+      remainingQuantity,
+      0,
+      remainingQuantity,
+      0,
+      0,
+      reserve,
+      'PENDING',
+      '',
+      'Reserved dividend cash: ' + reserve.toFixed(2)
+    ]);
+
+    changed++;
+  }
+
+  return changed;
+}
+
+
+
+
+
+
+
+function getDividendAmounts() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Dividends');
+
+  if (!sheet) {
+    throw new Error('Dividends sheet not found.');
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const balances = {};
+
+  for (let i = 1; i < data.length; i++) {
+    const symbol = String(data[i][0] || '').trim().toUpperCase();
+    const amount = Number(data[i][1]) || 0;
+
+    if (!symbol || amount <= 0) continue;
+
+    balances[symbol] = (balances[symbol] || 0) + amount;
+  }
+
+  return balances;
+}
+
+function getSortedTransactions() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Transactions');
+
+  if (!sheet) {
+    throw new Error('Transactions sheet not found.');
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const transactions = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+
+    const symbol = String(row[1] || '').trim().toUpperCase();
+    const type = String(row[2] || '').trim().toLowerCase();
+    const quantity = Number(row[3]) || 0;
+    const price = Number(row[4]) || 0;
+
+    if (!symbol || !['buy', 'sell'].includes(type) ||
+        quantity <= 0 || price <= 0) {
+      continue;
+    }
+
+    const date = row[0] instanceof Date
+      ? new Date(row[0])
+      : new Date(row[0]);
+
+    if (isNaN(date.getTime())) {
+      throw new Error('Invalid transaction date in row ' + (i + 1));
+    }
+
+    transactions.push({
+      row: i + 1,
+      date: date,
+      symbol: symbol,
+      type: type,
+      quantity: quantity,
+      price: price,
+      fees: Number(row[6]) || 0
+    });
+  }
+
+  transactions.sort((a, b) =>
+    a.date - b.date || a.row - b.row
+  );
+
+  return transactions;
+}
+
+function getTransactionAmounts(transaction) {
+  const gross =
+    (Number(transaction.quantity) || 0) *
+    (Number(transaction.price) || 0);
+
+  const enteredFee = Number(transaction.fees) || 0;
+
+  const fee = enteredFee > 0
+    ? enteredFee
+    : calculateEstimatedFee(gross);
+
+  const type = String(transaction.type || '')
+    .trim()
+    .toLowerCase();
+
+  if (type === 'buy') {
+    return {
+      gross: gross,
+      fee: fee,
+      totalCost: gross + fee,
+      netProceeds: 0
+    };
+  }
+
+  if (type === 'sell') {
+    return {
+      gross: gross,
+      fee: fee,
+      totalCost: 0,
+      netProceeds: gross - fee
+    };
+  }
+
+  throw new Error('Unknown transaction type.');
+}
+
+function getCalculatedHoldings() {
+  const transactions = getSortedTransactions();
+  const holdings = {};
+
+  for (const tx of transactions) {
+    const symbol = String(tx.symbol || '').trim().toUpperCase();
+
+    if (!symbol) continue;
+
+    if (!holdings[symbol]) {
+      holdings[symbol] = {
+        symbol: symbol,
+        quantity: 0,
+        totalCost: 0,
+        averageBuyPrice: 0
+      };
+    }
+
+    const holding = holdings[symbol];
+    const amounts = getTransactionAmounts(tx);
+
+    if (tx.type === 'buy') {
+      holding.quantity += tx.quantity;
+      holding.totalCost += amounts.totalCost;
+
+    } else if (tx.type === 'sell') {
+      if (tx.quantity > holding.quantity + 0.00000001) {
+        throw new Error(
+          'Sell quantity exceeds holdings in Transactions row ' + tx.row
+        );
+      }
+
+      const soldQuantity = Math.min(tx.quantity, holding.quantity);
+
+      if (holding.quantity > 0) {
+        const averageCost = holding.totalCost / holding.quantity;
+
+        holding.totalCost -= averageCost * soldQuantity;
+        holding.quantity -= soldQuantity;
+      }
+    }
+
+    if (holding.quantity < 0.00000001) {
+      holding.quantity = 0;
+      holding.totalCost = 0;
+    }
+
+    holding.averageBuyPrice = holding.quantity > 0
+      ? holding.totalCost / holding.quantity
+      : 0;
+  }
+
+  return holdings;
+}
+
+function getDividendStockSymbols() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Stocks');
+
+  if (!sheet) {
+    throw new Error('Stocks sheet not found.');
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const symbols = new Set();
+
+  for (let i = 1; i < data.length; i++) {
+    const symbol = String(data[i][0] || '').trim().toUpperCase();
+    const isDividendStock = data[i][3] === true || String(data[i][3]).toUpperCase() === 'TRUE';
+
+    if (symbol && isDividendStock) {
+      symbols.add(symbol);
+    }
+  }
+
+  return symbols;
+}
+function getStockName(symbol) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Stocks');
+
+  if (!sheet) {
+    throw new Error('Stocks sheet not found.');
+  }
+
+  const targetSymbol = String(symbol || '').trim().toUpperCase();
+  const data = sheet.getDataRange().getValues();
+
+  for (let i = 1; i < data.length; i++) {
+    const currentSymbol = String(data[i][0] || '')
+      .trim()
+      .toUpperCase();
+
+    if (currentSymbol === targetSymbol) {
+      return data[i][1] || '';
+    }
+  }
+
+  return '';
+}
+
+function calculateDividendBalances() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const balances = getDividendAmounts();
+  const sheet = ss.getSheetByName('System Data');
+  if (!sheet) throw new Error('System Data sheet not found.');
+  const data = sheet.getDataRange().getValues();
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const eventType = String(row[3] || '').trim().toUpperCase();
+    const targetSymbol = String(row[5] || '').trim().toUpperCase();
+    const status = String(row[14] || '').trim().toUpperCase();
+    if (!targetSymbol || status === 'CANCELLED') continue;
+    if (!Object.prototype.hasOwnProperty.call(balances, targetSymbol)) balances[targetSymbol] = 0;
+
+    if (eventType === 'DIVIDEND_SELL') {
+      balances[targetSymbol] += Number(row[13]) || 0;
+    } else if (eventType === 'DIVIDEND_BUY') {
+      balances[targetSymbol] -= Number(row[13]) || 0;
+    } else if (eventType === 'DIVIDEND_BUY_ORDER' && ['PENDING', 'PARTIAL'].includes(status)) {
+      // Column N on an open order is the remaining cash reserve, not an executed spend.
+      balances[targetSymbol] -= Number(row[13]) || 0;
+    }
+  }
+
+  Object.keys(balances).forEach(symbol => {
+    balances[symbol] = Math.round(balances[symbol] * 100) / 100;
+  });
+  return balances;
+}
+
+function recordDividendDate(e) {
+  if (!e || !e.range) return;
+
+  const sheet = e.range.getSheet();
+
+  if (sheet.getName() !== 'Dividends') return;
+  if (e.range.getRow() < 2 || e.range.getColumn() > 2) return;
+
+  const row = e.range.getRow();
+  const symbol = sheet.getRange(row, 1).getValue();
+  const amount = sheet.getRange(row, 2).getValue();
+  const dateCell = sheet.getRange(row, 3);
+
+  if (symbol && Number(amount) > 0 && !dateCell.getValue()) {
+    dateCell.setValue(new Date());
+  }
+}
+
+
+
+
+function processSellTransaction(transactionRow) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!transactions || !systemData) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const row = transactions
+    .getRange(transactionRow, 1, 1, 8)
+    .getValues()[0];
+
+  const symbol = String(row[1] || '').trim().toUpperCase();
+  const type = String(row[2] || '').trim().toUpperCase();
+  const quantity = Number(row[3]) || 0;
+  const price = Number(row[4]) || 0;
+  const gross = quantity * price;
+
+  if (type !== 'SELL' || !symbol || quantity <= 0 || gross <= 0) {
+    return 0;
+  }
+
+  const transactionId = String(row[7] || '').trim();
+
+  if (!transactionId) {
+    throw new Error('Transaction ID missing. Run setupTransactionIDs first.');
+  }
+
+  const enteredFees = Number(row[6]) || 0;
+  const fees = enteredFees > 0
+    ? enteredFees
+    : calculateEstimatedFee(gross);
+
+  const events = systemData.getDataRange().getValues();
+
+  // منع إعادة معالجة العملية، مع دعم سجلات النظام القديمة.
+  const legacyId = 'SELL_TX_' + transactionRow;
+
+  for (let i = 1; i < events.length; i++) {
+    const linkedRecord = String(events[i][15] || '').trim();
+
+    if (
+      linkedRecord === transactionId ||
+      linkedRecord === legacyId
+    ) {
+      return 0;
+    }
+  }
+
+  const now = new Date();
+  const newEvents = [];
+
+  newEvents.push([
+    Utilities.getUuid(),
+    now,
+    row[0],
+    'SELL_PROCESSED',
+    symbol,
+    '',
+    'TRANSACTION',
+    transactionRow,
+    quantity,
+    quantity,
+    0,
+    gross,
+    fees,
+    gross - fees,
+    'COMPLETED',
+    transactionId,
+    'Sell transaction processing record'
+  ]);
+
+  const reservations = [];
+
+  for (let i = 1; i < events.length; i++) {
+    const event = events[i];
+
+    if (
+      String(event[3] || '').toUpperCase() !== 'SELL_RESERVATION' ||
+      String(event[4] || '').toUpperCase() !== symbol ||
+      !['PENDING', 'PARTIAL'].includes(
+        String(event[14] || '').toUpperCase()
+      ) ||
+      (Number(event[10]) || 0) <= 0
+    ) {
+      continue;
+    }
+
+    reservations.push({
+      row: i + 1,
+      targetSymbol: String(event[5] || '').trim().toUpperCase(),
+      remaining: Number(event[10]) || 0,
+      allocated: Number(event[9]) || 0,
+      gross: Number(event[11]) || 0,
+      fees: Number(event[12]) || 0,
+      net: Number(event[13]) || 0
+    });
+  }
+
+  reservations.sort((a, b) => a.row - b.row);
+
+  let remainingSold = quantity;
+
+  for (const reservation of reservations) {
+    if (remainingSold <= 0) break;
+
+    const allocatedNow = Math.min(
+      remainingSold,
+      reservation.remaining
+    );
+
+    const ratio = allocatedNow / quantity;
+    const allocatedGross = gross * ratio;
+    const allocatedFees = fees * ratio;
+    const allocatedNet = allocatedGross - allocatedFees;
+    const newRemaining = reservation.remaining - allocatedNow;
+
+    systemData.getRange(reservation.row, 10, 1, 6).setValues([[
+      reservation.allocated + allocatedNow,
+      newRemaining,
+      reservation.gross + allocatedGross,
+      reservation.fees + allocatedFees,
+      reservation.net + allocatedNet,
+      newRemaining <= 0 ? 'COMPLETED' : 'PARTIAL'
+    ]]);
+
+    newEvents.push([
+      Utilities.getUuid(),
+      now,
+      row[0],
+      'DIVIDEND_SELL',
+      symbol,
+      reservation.targetSymbol,
+      'TRANSACTION',
+      transactionRow,
+      allocatedNow,
+      allocatedNow,
+      0,
+      allocatedGross,
+      allocatedFees,
+      allocatedNet,
+      'COMPLETED',
+      transactionId,
+      'Dividend sale proceeds'
+    ]);
+
+    remainingSold -= allocatedNow;
+  }
+
+  if (remainingSold > 0) {
+    newEvents.push([
+      Utilities.getUuid(),
+      now,
+      row[0],
+      'REBUY_RESERVATION',
+      symbol,
+      symbol,
+      'TRANSACTION',
+      transactionRow,
+      remainingSold,
+      0,
+      remainingSold,
+      0,
+      0,
+      0,
+      'PENDING',
+      transactionId,
+      'Excess sale quantity to rebuy'
+    ]);
+  }
+
+  systemData.getRange(
+    systemData.getLastRow() + 1,
+    1,
+    newEvents.length,
+    17
+  ).setValues(newEvents);
+
+  return newEvents.length;
+}
+
+
+
+
+function processBuyTransaction(transactionRow) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+  const systemData = ss.getSheetByName('System Data');
+  const settings = ss.getSheetByName('Settings');
+
+  if (!transactions || !systemData || !settings) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const row = transactions
+    .getRange(transactionRow, 1, 1, 8)
+    .getValues()[0];
+
+  const symbol = String(row[1] || '').trim().toUpperCase();
+  const type = String(row[2] || '').trim().toUpperCase();
+  const quantity = Number(row[3]) || 0;
+  const price = Number(row[4]) || 0;
+  const gross = quantity * price;
+
+  if (type !== 'BUY' || !symbol || quantity <= 0 || gross <= 0) {
+    return 0;
+  }
+
+  const transactionId = String(row[7] || '').trim();
+
+  if (!transactionId) {
+    throw new Error('Transaction ID missing. Run setupTransactionIDs first.');
+  }
+
+  const enteredFees = Number(row[6]) || 0;
+  const fees = enteredFees > 0
+    ? enteredFees
+    : calculateEstimatedFee(gross);
+
+  const events = systemData.getDataRange().getValues();
+  const legacyId = 'BUY_TX_' + transactionRow;
+
+  for (let i = 1; i < events.length; i++) {
+    const linkedRecord = String(events[i][15] || '').trim();
+
+    if (
+      linkedRecord === transactionId ||
+      linkedRecord === legacyId
+    ) {
+      return 0;
+    }
+  }
+
+  const orders = [];
+
+  for (let i = 1; i < events.length; i++) {
+    const event = events[i];
+
+    const eventType = String(event[3] || '').trim().toUpperCase();
+    const orderSymbol = String(event[4] || '').trim().toUpperCase();
+    const status = String(event[14] || '').trim().toUpperCase();
+    const remaining = Number(event[10]) || 0;
+
+    if (
+      !['REBUY_RESERVATION', 'DIVIDEND_BUY_ORDER'].includes(eventType) ||
+      orderSymbol !== symbol ||
+      !['PENDING', 'PARTIAL'].includes(status) ||
+      remaining <= 0
+    ) {
+      continue;
+    }
+
+    orders.push({
+      row: i + 1,
+      eventType,
+      targetSymbol: String(event[5] || '').trim().toUpperCase(),
+      remaining,
+      allocated: Number(event[9]) || 0,
+      gross: Number(event[11]) || 0,
+      fees: Number(event[12]) || 0,
+      reservedCash: Number(event[13]) || 0
+    });
+  }
+
+  orders.sort((a, b) => a.row - b.row);
+
+  let remainingBought = quantity;
+  const now = new Date();
+  const newEvents = [];
+
+  for (const order of orders) {
+    if (remainingBought <= 0) break;
+
+    const allocatedNow = Math.min(
+      remainingBought,
+      order.remaining
+    );
+
+    const ratio = allocatedNow / quantity;
+    const allocatedGross = gross * ratio;
+    const allocatedFees = fees * ratio;
+    const allocatedCost = allocatedGross + allocatedFees;
+    const newRemaining = order.remaining - allocatedNow;
+
+    const newReserve = order.eventType === 'DIVIDEND_BUY_ORDER'
+      ? Math.max(0, order.reservedCash - allocatedCost)
+      : 0;
+
+    systemData.getRange(order.row, 10, 1, 6).setValues([[
+      order.allocated + allocatedNow,
+      newRemaining,
+      order.gross + allocatedGross,
+      order.fees + allocatedFees,
+      newReserve,
+      newRemaining <= 0 ? 'COMPLETED' : 'PARTIAL'
+    ]]);
+
+    if (order.eventType === 'DIVIDEND_BUY_ORDER') {
+      newEvents.push([
+        Utilities.getUuid(),
+        now,
+        row[0],
+        'DIVIDEND_BUY',
+        symbol,
+        order.targetSymbol,
+        'TRANSACTION',
+        transactionRow,
+        allocatedNow,
+        allocatedNow,
+        0,
+        allocatedGross,
+        allocatedFees,
+        allocatedCost,
+        'COMPLETED',
+        transactionId,
+        'Dividend-funded buy'
+      ]);
+    }
+
+    remainingBought -= allocatedNow;
+  }
+
+  newEvents.push([
+    Utilities.getUuid(),
+    now,
+    row[0],
+    'BUY_PROCESSED',
+    symbol,
+    '',
+    'TRANSACTION',
+    transactionRow,
+    quantity,
+    quantity - remainingBought,
+    remainingBought,
+    gross,
+    fees,
+    gross + fees,
+    'COMPLETED',
+    transactionId,
+    'Buy transaction processing record'
+  ]);
+
+  systemData.getRange(
+    systemData.getLastRow() + 1,
+    1,
+    newEvents.length,
+    17
+  ).setValues(newEvents);
+
+  return quantity - remainingBought;
+}
+
+function setupTransactionIDs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Transactions');
+
+  if (!sheet) throw new Error('Transactions sheet not found.');
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+
+  const range = sheet.getRange(2, 8, lastRow - 1, 1);
+  const ids = range.getValues();
+
+  let updated = 0;
+
+  for (let i = 0; i < lastRow - 1; i++) {
+    const row = sheet.getRange(i + 2, 1, 1, 7).getValues()[0];
+    const hasTransaction = row.some(value => value !== '');
+
+    if (hasTransaction && !ids[i][0]) {
+      ids[i][0] = Utilities.getUuid();
+      updated++;
+    }
+  }
+
+  range.setValues(ids);
+  sheet.hideColumns(8);
+
+  ss.toast(updated + ' transaction IDs created.', 'Setup', 5);
+}
+
+
+function checkSystemRebuild() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+
+  if (!transactions) throw new Error('Transactions sheet not found.');
+
+  const data = transactions.getDataRange().getValues();
+  const ids = new Set();
+  const errors = [];
+  let buys = 0;
+  let sells = 0;
+  let totalBuyQty = 0;
+  let totalSellQty = 0;
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const symbol = String(row[1] || '').trim().toUpperCase();
+    const type = String(row[2] || '').trim().toLowerCase();
+    const quantity = Number(row[3]) || 0;
+    const price = Number(row[4]) || 0;
+    const id = String(row[7] || '').trim();
+
+    if (!symbol && !type && !quantity && !price) continue;
+
+    if (!id) {
+      errors.push('Missing Transaction ID at row ' + (i + 1));
+    } else if (ids.has(id)) {
+      errors.push('Duplicate Transaction ID at row ' + (i + 1));
+    } else {
+      ids.add(id);
+    }
+
+    if (!['buy', 'sell'].includes(type)) {
+      errors.push('Invalid transaction type at row ' + (i + 1));
+      continue;
+    }
+
+    if (!symbol || quantity <= 0 || price <= 0) {
+      errors.push('Invalid transaction data at row ' + (i + 1));
+      continue;
+    }
+
+    if (type === 'buy') {
+      buys++;
+      totalBuyQty += quantity;
+    } else {
+      sells++;
+      totalSellQty += quantity;
+    }
+  }
+
+  const report = [
+    'SYSTEM REBUILD CHECK',
+    'Transactions checked: ' + (buys + sells),
+    'BUY transactions: ' + buys,
+    'SELL transactions: ' + sells,
+    'Total BUY quantity: ' + totalBuyQty,
+    'Total SELL quantity: ' + totalSellQty,
+    'Unique Transaction IDs: ' + ids.size,
+    '',
+    'Errors: ' + errors.length,
+    ...errors
+  ];
+
+  Logger.log(report.join('\n'));
+  SpreadsheetApp.getUi().alert(report.join('\n'));
+}
+
+function checkHoldingsBeforeRebuild() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Holdings');
+
+  if (!sheet) throw new Error('Holdings sheet not found.');
+
+  const calculated = getCalculatedHoldings();
+  const data = sheet.getDataRange().getValues();
+  const current = {};
+
+  for (let i = 1; i < data.length; i++) {
+    const symbol = String(data[i][0] || '').trim().toUpperCase();
+    if (!symbol) continue;
+
+    current[symbol] = {
+      quantity: Number(data[i][2]) || 0,
+      averageBuyPrice: Number(data[i][3]) || 0,
+      totalCost: Number(data[i][4]) || 0
+    };
+  }
+
+  const symbols = new Set([
+    ...Object.keys(calculated),
+    ...Object.keys(current)
+  ]);
+
+  const differences = [];
+
+  for (const symbol of symbols) {
+    const expected = calculated[symbol] || {
+      quantity: 0,
+      totalCost: 0,
+      averageBuyPrice: 0
+    };
+
+    const actual = current[symbol] || {
+      quantity: 0,
+      totalCost: 0,
+      averageBuyPrice: 0
+    };
+
+    const quantityDiff = expected.quantity - actual.quantity;
+    const costDiff = expected.totalCost - actual.totalCost;
+
+    if (
+      Math.abs(quantityDiff) > 0.000001 ||
+      Math.abs(costDiff) > 0.01
+    ) {
+      differences.push(
+        symbol +
+        ' | Current Qty: ' + actual.quantity +
+        ' | Expected Qty: ' + expected.quantity +
+        ' | Current Cost: ' + actual.totalCost.toFixed(2) +
+        ' | Expected Cost: ' + expected.totalCost.toFixed(2)
+      );
+    }
+  }
+
+  const report = [
+    'HOLDINGS COMPARISON',
+    'Symbols checked: ' + symbols.size,
+    'Differences: ' + differences.length,
+    '',
+    ...differences
+  ];
+
+  Logger.log(report.join('\n'));
+  SpreadsheetApp.getUi().alert(report.join('\n'));
+}
+
+function checkSystemDataBeforeRebuild() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('System Data');
+  const transactions = ss.getSheetByName('Transactions');
+
+  if (!sheet || !transactions) {
+    throw new Error('Required sheet not found.');
+  }
+
+  const events = sheet.getDataRange().getValues();
+  const txData = transactions.getDataRange().getValues();
+
+  const validIds = new Set();
+
+  for (let i = 1; i < txData.length; i++) {
+    const id = String(txData[i][7] || '').trim();
+    if (id) validIds.add(id);
+  }
+
+  const eventCounts = {};
+  const missingTransactions = [];
+  const duplicateLinks = {};
+  const links = new Set();
+
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
+    const type = String(row[3] || '').trim().toUpperCase();
+    const linkedId = String(row[15] || '').trim();
+
+    eventCounts[type] = (eventCounts[type] || 0) + 1;
+
+    if (linkedId) {
+      if (
+        linkedId.startsWith('BUY_TX_') ||
+        linkedId.startsWith('SELL_TX_')
+      ) {
+        if (!validIds.has(linkedId)) {
+          missingTransactions.push(
+            'Row ' + (i + 1) + ': ' + linkedId
+          );
+        }
+      }
+
+      if (links.has(linkedId)) {
+        duplicateLinks[linkedId] =
+          (duplicateLinks[linkedId] || 1) + 1;
+      } else {
+        links.add(linkedId);
+      }
+    }
+  }
+
+  const report = [
+    'SYSTEM DATA AUDIT',
+    'Total event rows: ' + (events.length - 1),
+    '',
+    'Event types:'
+  ];
+
+  Object.keys(eventCounts).sort().forEach(type => {
+    report.push(type + ': ' + eventCounts[type]);
+  });
+
+  report.push(
+    '',
+    'Links to missing transactions: ' + missingTransactions.length,
+    ...missingTransactions,
+    '',
+    'Repeated links: ' + Object.keys(duplicateLinks).length
+  );
+
+  Object.keys(duplicateLinks).forEach(id => {
+    report.push(id + ': ' + duplicateLinks[id] + ' times');
+  });
+
+  Logger.log(report.join('\n'));
+  SpreadsheetApp.getUi().alert(report.join('\n'));
+}
+
+function previewSystemRebuild() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+
+  if (!transactions) throw new Error('Transactions sheet not found.');
+
+  const sorted = getSortedTransactions();
+  const ids = transactions.getDataRange().getValues();
+  const events = [];
+  const usedIds = new Set();
+  const holdings = {};
+
+  for (const tx of sorted) {
+    const id = String(ids[tx.row - 1][7] || '').trim();
+
+    if (!id || usedIds.has(id)) {
+      throw new Error('Missing or duplicate Transaction ID at row ' + tx.row);
+    }
+    usedIds.add(id);
+
+    const symbol = tx.symbol;
+    const amounts = getTransactionAmounts(tx);
+
+    if (!holdings[symbol]) {
+      holdings[symbol] = {quantity: 0, totalCost: 0};
+    }
+
+    const holding = holdings[symbol];
+
+    if (tx.type === 'buy') {
+      holding.quantity += tx.quantity;
+      holding.totalCost += amounts.totalCost;
+
+      events.push([
+        'BUY_PROCESSED',
+        symbol,
+        tx.quantity,
+        tx.quantity,
+        0,
+        amounts.gross,
+        amounts.fee,
+        amounts.totalCost,
+        'COMPLETED',
+        id
+      ]);
+    } else {
+      if (tx.quantity > holding.quantity + 0.00000001) {
+        throw new Error('Sell exceeds holdings at row ' + tx.row);
+      }
+
+      const sold = Math.min(tx.quantity, holding.quantity);
+      const averageCost = holding.quantity > 0
+        ? holding.totalCost / holding.quantity
+        : 0;
+
+      holding.totalCost -= averageCost * sold;
+      holding.quantity -= sold;
+
+      events.push([
+        'SELL_PROCESSED',
+        symbol,
+        tx.quantity,
+        tx.quantity,
+        0,
+        amounts.gross,
+        amounts.fee,
+        amounts.netProceeds,
+        'COMPLETED',
+        id
+      ]);
+    }
+  }
+
+  const summary = Object.keys(holdings).map(symbol => {
+    const item = holdings[symbol];
+    return symbol + ': ' + item.quantity +
+      ' shares | Cost: ' + item.totalCost.toFixed(2);
+  });
+
+  const report = [
+    'SYSTEM REBUILD PREVIEW',
+    'Transactions: ' + sorted.length,
+    'Events to create: ' + events.length,
+    'Sell reservations: 0',
+    'Dividend buy orders: 0',
+    'Dividend sell events: 0',
+    '',
+    'Calculated holdings:',
+    ...summary,
+    '',
+    'No sheets were modified.'
+  ];
+
+  Logger.log(report.join('\n'));
+  SpreadsheetApp.getUi().alert(report.join('\n'));
+}
+
+
+
+function rebuildSystemData() {
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(10000)) {
+    throw new Error('Another update is running.');
+  }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const transactions = ss.getSheetByName('Transactions');
+    const systemData = ss.getSheetByName('System Data');
+
+    if (!transactions || !systemData) {
+      throw new Error('Required sheet not found.');
+    }
+
+    const headers = [
+      'Record ID',
+      'Created At',
+      'Event Date',
+      'Event Type',
+      'Symbol',
+      'Target Symbol',
+      'Source Type',
+      'Source Row',
+      'Original Quantity',
+      'Allocated Quantity',
+      'Remaining Quantity',
+      'Gross Amount',
+      'Fees',
+      'Net Amount',
+      'Status',
+      'Linked Record',
+      'Notes'
+    ];
+
+    const existingHeaders = systemData
+      .getRange(1, 1, 1, 17)
+      .getValues()[0];
+
+    if (headers.some((header, i) => header !== existingHeaders[i])) {
+      throw new Error('System Data headers do not match.');
+    }
+
+    const sorted = getSortedTransactions();
+    const txData = transactions.getDataRange().getValues();
+    const oldData = systemData.getDataRange().getValues();
+
+    const ids = new Set();
+    const rows = [];
+    const preservedRows = [];
+    const now = new Date();
+
+    // Preserve dividend and reservation records.
+    const preservedTypes = new Set([
+      'DIVIDEND_BUY_ORDER',
+      'DIVIDEND_BUY',
+      'DIVIDEND_SELL',
+      'SELL_RESERVATION',
+      'REBUY_RESERVATION'
+    ]);
+
+    for (let i = 1; i < oldData.length; i++) {
+      const eventType = String(oldData[i][3] || '')
+        .trim()
+        .toUpperCase();
+
+      if (preservedTypes.has(eventType)) {
+        preservedRows.push(oldData[i]);
+      }
+    }
+
+    // Rebuild transaction records.
+    for (const tx of sorted) {
+      const id = String(txData[tx.row - 1][7] || '').trim();
+
+      if (!id || ids.has(id)) {
+        throw new Error(
+          'Missing or duplicate Transaction ID at row ' + tx.row
+        );
+      }
+
+      ids.add(id);
+
+      const amounts = getTransactionAmounts(tx);
+
+      rows.push([
+        Utilities.getUuid(),
+        now,
+        tx.date,
+        tx.type === 'buy' ? 'BUY_PROCESSED' : 'SELL_PROCESSED',
+        tx.symbol,
+        '',
+        'TRANSACTION',
+        tx.row,
+        tx.quantity,
+        tx.quantity,
+        0,
+        amounts.gross,
+        amounts.fee,
+        tx.type === 'buy'
+          ? amounts.totalCost
+          : amounts.netProceeds,
+        'COMPLETED',
+        id,
+        'Rebuilt from Transactions'
+      ]);
+    }
+
+    const allRows = [...rows, ...preservedRows];
+
+    // Replace old records after successful validation.
+    if (systemData.getLastRow() > 1) {
+      systemData
+        .getRange(2, 1, systemData.getLastRow() - 1, 17)
+        .clearContent();
+    }
+
+    if (allRows.length > 0) {
+      systemData
+        .getRange(2, 1, allRows.length, 17)
+        .setValues(allRows);
+    }
+
+    updateHoldings();
+    updateDividendSummary();
+    updateToDo();
+
+    ss.toast(
+      rows.length + ' transaction records rebuilt. ' +
+      preservedRows.length + ' existing events preserved.',
+      'Rebuild complete',
+      5
+    );
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+
+
+function handleTransactionChange(e) {
+  if (!e || e.changeType !== 'REMOVE_ROW') return;
+
+  // rebuildSystemData manages its own document lock.
+  rebuildSystemData();
+
+  syncDividendBuyOrders();
+  syncSellReservations();
+
+  updateHoldings();
+  updateDashboard();
+  updateToDo();
+}
+
+
+
+function setupTransactionChangeTrigger() {
+  const ss = SpreadsheetApp.getActive();
+
+  ScriptApp.getProjectTriggers().forEach(trigger => {
+    if (trigger.getHandlerFunction() === 'handleTransactionChange') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+
+  ScriptApp.newTrigger('handleTransactionChange')
+    .forSpreadsheet(ss)
+    .onChange()
+    .create();
+}
+
+
+function setupTransactionProcessingLog() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetName = 'Transaction Processing Log';
+
+  let sheet = ss.getSheetByName(sheetName);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+
+  const headers = [
+    'Log ID',
+    'Transaction ID',
+    'Transaction Row',
+    'Version',
+    'Timestamp',
+    'Action',
+    'Transaction Snapshot',
+    'Before Images',
+    'Created Record IDs',
+    'Status',
+    'Notes'
+  ];
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length)
+      .setValues([headers]);
+  } else {
+    const currentHeaders = sheet
+      .getRange(1, 1, 1, headers.length)
+      .getValues()[0];
+
+    const matches = headers.every(
+      (header, index) => currentHeaders[index] === header
+    );
+
+    if (!matches) {
+      throw new Error(
+        'Processing Log headers do not match. No changes were made.'
+      );
+    }
+  }
+
+  if (sheet.getMaxColumns() < headers.length) {
+    sheet.insertColumnsAfter(
+      sheet.getMaxColumns(),
+      headers.length - sheet.getMaxColumns()
+    );
+  }
+
+  sheet.getRange(1, 1, 1, headers.length)
+    .setFontWeight('bold');
+
+  sheet.setFrozenRows(1);
+  sheet.hideSheet();
+
+  ss.toast(
+    'Processing Log is ready.',
+    'Setup complete',
+    5
+  );
+}
+
+
+function captureTransactionProcessingState(transactionRow) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!transactions || !systemData) {
+    throw new Error('Required sheets not found.');
+  }
+
+  const transaction = transactions
+    .getRange(transactionRow, 1, 1, 8)
+    .getValues()[0];
+
+  const events = systemData.getDataRange().getValues();
+  const snapshot = [];
+
+  for (let i = 1; i < events.length; i++) {
+    const id = String(events[i][0] || '').trim();
+
+    if (id) {
+      snapshot.push({
+        row: i + 1,
+        id: id,
+        values: events[i]
+      });
+    }
+  }
+
+  return {
+    transactionId: String(transaction[7] || '').trim(),
+    transactionRow: transactionRow,
+    transactionSnapshot: JSON.stringify(transaction),
+    systemDataSnapshot: snapshot
+  };
+}
+
+
+function compareTransactionProcessingState(beforeState) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!systemData) {
+    throw new Error('System Data sheet not found.');
+  }
+
+  const events = systemData.getDataRange().getValues();
+  const beforeMap = new Map();
+  const afterMap = new Map();
+
+  beforeState.systemDataSnapshot.forEach(item => {
+    beforeMap.set(item.id, item);
+  });
+
+  for (let i = 1; i < events.length; i++) {
+    const id = String(events[i][0] || '').trim();
+
+    if (id) {
+      afterMap.set(id, {
+        row: i + 1,
+        id: id,
+        values: events[i]
+      });
+    }
+  }
+
+  const beforeImages = [];
+  const afterImages = [];
+  const createdRecordIds = [];
+  const deletedRecordIds = [];
+
+  for (const [id, oldItem] of beforeMap) {
+    const newItem = afterMap.get(id);
+
+    if (
+      !newItem ||
+      JSON.stringify(oldItem.values) !== JSON.stringify(newItem.values)
+    ) {
+      beforeImages.push(oldItem);
+
+      if (newItem) {
+        afterImages.push(newItem);
+      } else {
+        deletedRecordIds.push(id);
+      }
+    }
+  }
+
+  for (const [id, newItem] of afterMap) {
+    if (!beforeMap.has(id)) {
+      createdRecordIds.push(id);
+      afterImages.push(newItem);
+    }
+  }
+
+  return {
+    beforeImages: beforeImages,
+    afterImages: afterImages,
+    createdRecordIds: createdRecordIds,
+    deletedRecordIds: deletedRecordIds
+  };
+}
+
+
+
+function saveTransactionProcessingVersion(
+  beforeState,
+  comparison,
+  action,
+  notes
+) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const log = ss.getSheetByName('Transaction Processing Log');
+
+  if (!log) {
+    throw new Error('Run setupTransactionProcessingLog first.');
+  }
+
+  const transactionId = String(
+    beforeState.transactionId || ''
+  ).trim();
+
+  const transactionRow = Number(beforeState.transactionRow);
+
+  if (!transactionId || !Number.isInteger(transactionRow) || transactionRow < 2) {
+    throw new Error('Invalid transaction information.');
+  }
+
+  if (
+    !comparison ||
+    !Array.isArray(comparison.beforeImages) ||
+    !Array.isArray(comparison.afterImages) ||
+    !Array.isArray(comparison.createdRecordIds) ||
+    !Array.isArray(comparison.deletedRecordIds)
+  ) {
+    throw new Error('Invalid transaction comparison data.');
+  }
+
+  if (log.getMaxColumns() < 12) {
+    log.insertColumnsAfter(
+      log.getMaxColumns(),
+      12 - log.getMaxColumns()
+    );
+  }
+
+  log.getRange('L1').setValue('After Images');
+
+  const lastRow = log.getLastRow();
+
+  const previousVersions = lastRow > 1
+    ? log.getRange(2, 1, lastRow - 1, 4).getValues()
+    : [];
+
+  let version = 1;
+
+  for (const row of previousVersions) {
+    if (String(row[1] || '').trim() === transactionId) {
+      const previousVersion = Number(row[3]) || 0;
+      version = Math.max(version, previousVersion + 1);
+    }
+  }
+
+  const logId = Utilities.getUuid();
+
+  const afterPayload = JSON.stringify({
+    afterImages: comparison.afterImages,
+    deletedRecordIds: comparison.deletedRecordIds
+  });
+
+  const beforePayload = JSON.stringify(comparison.beforeImages);
+  const createdPayload = JSON.stringify(comparison.createdRecordIds);
+
+  if (
+    !beforePayload ||
+    !createdPayload ||
+    !afterPayload
+  ) {
+    throw new Error('Could not prepare transaction history.');
+  }
+
+  // Verify that all saved JSON data can be read back.
+  JSON.parse(beforePayload);
+  JSON.parse(createdPayload);
+  JSON.parse(afterPayload);
+
+  const newRow = Math.max(log.getLastRow() + 1, 2);
+
+  const record = [
+    logId,
+    transactionId,
+    transactionRow,
+    version,
+    new Date(),
+    String(action || ''),
+    String(beforeState.transactionSnapshot || ''),
+    beforePayload,
+    createdPayload,
+    'PENDING',
+    String(notes || ''),
+    afterPayload
+  ];
+
+  // Write the complete record as pending.
+  log.getRange(newRow, 1, 1, 12).setValues([record]);
+  SpreadsheetApp.flush();
+
+  // Read the record back and verify its contents.
+  const saved = log.getRange(newRow, 1, 1, 12).getValues()[0];
+
+  if (
+    String(saved[0]) !== logId ||
+    String(saved[1]) !== transactionId ||
+    Number(saved[2]) !== transactionRow ||
+    Number(saved[3]) !== version ||
+    String(saved[7]) !== beforePayload ||
+    String(saved[8]) !== createdPayload ||
+    String(saved[11]) !== afterPayload ||
+    String(saved[9]) !== 'PENDING'
+  ) {
+    throw new Error(
+      'Transaction history verification failed. Processing must not continue.'
+    );
+  }
+
+  // Mark the record as complete only after successful verification.
+  log.getRange(newRow, 10).setValue('RECORDED');
+  SpreadsheetApp.flush();
+
+  const finalStatus = String(
+    log.getRange(newRow, 10).getValue()
+  ).trim();
+
+  if (finalStatus !== 'RECORDED') {
+    throw new Error(
+      'Transaction history could not be finalized.'
+    );
+  }
+
+  return version;
+}
+
+
+
+
+
+
+function rollbackTransactionProcessingVersion(transactionId) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const log = ss.getSheetByName('Transaction Processing Log');
+  const systemData = ss.getSheetByName('System Data');
+
+  if (!log || !systemData) {
+    throw new Error('Processing log or System Data sheet not found.');
+  }
+
+  transactionId = String(transactionId || '').trim();
+
+  if (!transactionId) {
+    throw new Error('Transaction ID is required.');
+  }
+
+  const logLastRow = log.getLastRow();
+
+  if (logLastRow < 2) {
+    throw new Error('No processing history found.');
+  }
+
+  const logData = log.getRange(
+    2, 1, logLastRow - 1, 12
+  ).getValues();
+
+  let targetIndex = -1;
+
+  for (let i = 0; i < logData.length; i++) {
+    if (String(logData[i][1] || '').trim() === transactionId) {
+      targetIndex = i;
+    }
+  }
+
+  if (targetIndex === -1) {
+    throw new Error('No processing version found for this transaction.');
+  }
+
+  if (targetIndex !== logData.length - 1) {
+    throw new Error(
+      'Rollback blocked: a newer processing record exists.'
+    );
+  }
+
+  const record = logData[targetIndex];
+  const logRow = targetIndex + 2;
+  const status = String(record[9] || '').trim();
+
+  if (!['RECORDED', 'ROLLBACK_PENDING'].includes(status)) {
+    throw new Error('This processing record is not available for rollback.');
+  }
+
+  let beforeImages;
+  let createdRecordIds;
+  let afterData;
+
+  try {
+    beforeImages = JSON.parse(record[7] || '[]');
+    createdRecordIds = JSON.parse(record[8] || '[]');
+    afterData = JSON.parse(record[11] || '{}');
+  } catch (error) {
+    throw new Error('Processing history is damaged or unreadable.');
+  }
+
+  if (!afterData || typeof afterData !== 'object') {
+    throw new Error('Invalid after-image data.');
+  }
+
+  const afterImages = afterData.afterImages || [];
+  const deletedRecordIds = afterData.deletedRecordIds || [];
+
+  if (
+    !Array.isArray(beforeImages) ||
+    !Array.isArray(createdRecordIds) ||
+    !Array.isArray(afterImages) ||
+    !Array.isArray(deletedRecordIds)
+  ) {
+    throw new Error('Processing history has an invalid structure.');
+  }
+
+  // Normalize dates because JSON converts Date objects into strings.
+  function normalizeValue(value, columnIndex) {
+    if (
+      (columnIndex === 1 || columnIndex === 2) &&
+      value instanceof Date
+    ) {
+      return 'DATE:' + value.toISOString();
+    }
+
+    if (
+      (columnIndex === 1 || columnIndex === 2) &&
+      typeof value === 'string' &&
+      /^\d{4}-\d{2}-\d{2}T/.test(value)
+    ) {
+      const parsed = new Date(value);
+
+      if (!isNaN(parsed.getTime())) {
+        return 'DATE:' + parsed.toISOString();
+      }
+    }
+
+    return value;
+  }
+
+  function rowsMatch(first, second) {
+    if (
+      !Array.isArray(first) ||
+      !Array.isArray(second) ||
+      first.length !== 17 ||
+      second.length !== 17
+    ) {
+      return false;
+    }
+
+    for (let i = 0; i < 17; i++) {
+      if (
+        normalizeValue(first[i], i) !==
+        normalizeValue(second[i], i)
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function restoreDates(row) {
+    const restored = row.slice();
+
+    [1, 2].forEach(index => {
+      const value = restored[index];
+
+      if (
+        typeof value === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T/.test(value)
+      ) {
+        const parsed = new Date(value);
+
+        if (!isNaN(parsed.getTime())) {
+          restored[index] = parsed;
+        }
+      }
+    });
+
+    return restored;
+  }
+
+  const beforeMap = new Map();
+
+  for (const item of beforeImages) {
+    if (
+      !item ||
+      !item.id ||
+      !Array.isArray(item.values) ||
+      item.values.length !== 17 ||
+      !Number.isInteger(Number(item.row)) ||
+      Number(item.row) < 2
+    ) {
+      throw new Error('Invalid before-image in processing history.');
+    }
+
+    const id = String(item.id).trim();
+
+    if (
+      String(item.values[0] || '').trim() !== id ||
+      beforeMap.has(id)
+    ) {
+      throw new Error('Duplicate or inconsistent before-image ID: ' + id);
+    }
+
+    beforeMap.set(id, item);
+  }
+
+  const createdSet = new Set();
+
+  for (const idValue of createdRecordIds) {
+    const id = String(idValue || '').trim();
+
+    if (!id || createdSet.has(id) || beforeMap.has(id)) {
+      throw new Error('Invalid or duplicate created record ID.');
+    }
+
+    createdSet.add(id);
+  }
+
+  const deletedSet = new Set();
+
+  for (const idValue of deletedRecordIds) {
+    const id = String(idValue || '').trim();
+
+    if (!id || deletedSet.has(id) || !beforeMap.has(id)) {
+      throw new Error('Invalid or duplicate deleted record ID.');
+    }
+
+    deletedSet.add(id);
+  }
+
+  const afterMap = new Map();
+
+  for (const item of afterImages) {
+    if (
+      !item ||
+      !item.id ||
+      !Array.isArray(item.values) ||
+      item.values.length !== 17
+    ) {
+      throw new Error('Invalid after-image in processing history.');
+    }
+
+    const id = String(item.id).trim();
+
+    if (
+      String(item.values[0] || '').trim() !== id ||
+      afterMap.has(id)
+    ) {
+      throw new Error('Duplicate or inconsistent after-image ID: ' + id);
+    }
+
+    afterMap.set(id, item);
+  }
+
+  for (const id of createdSet) {
+    if (!afterMap.has(id)) {
+      throw new Error('Created record is missing from after-images: ' + id);
+    }
+  }
+
+  for (const [id] of beforeMap) {
+    if (deletedSet.has(id)) {
+      if (afterMap.has(id)) {
+        throw new Error('Deleted record unexpectedly has an after-image: ' + id);
+      }
+    } else if (!afterMap.has(id)) {
+      throw new Error('Changed record is missing its after-image: ' + id);
+    }
+  }
+
+  const lastRow = systemData.getLastRow();
+
+  if (lastRow < 1) {
+    throw new Error('System Data is empty.');
+  }
+
+  const currentData = systemData.getRange(
+    1, 1, lastRow, 17
+  ).getValues();
+
+  const currentMap = new Map();
+
+  for (let i = 1; i < currentData.length; i++) {
+    const id = String(currentData[i][0] || '').trim();
+
+    if (!id) continue;
+
+    if (currentMap.has(id)) {
+      throw new Error('Duplicate System Data record ID: ' + id);
+    }
+
+    currentMap.set(id, {
+      row: i + 1,
+      values: currentData[i]
+    });
+  }
+
+  // Recover a previous attempt that completed the data write
+  // but failed before updating the log status.
+  if (status === 'ROLLBACK_PENDING') {
+    let alreadyRestored = true;
+
+    for (const id of createdSet) {
+      if (currentMap.has(id)) {
+        alreadyRestored = false;
+        break;
+      }
+    }
+
+    if (alreadyRestored) {
+      for (const [id, item] of beforeMap) {
+        const current = currentMap.get(id);
+
+        if (!current || !rowsMatch(current.values, item.values)) {
+          alreadyRestored = false;
+          break;
+        }
+      }
+    }
+
+    if (!alreadyRestored) {
+      throw new Error(
+        'Rollback is pending, but the data is not fully restored. ' +
+        'Do not edit System Data or retry automatically. Manual review is required.'
+      );
+    }
+
+    log.getRange(logRow, 10).setValue('ROLLED_BACK');
+    log.getRange(logRow, 11).setValue(
+      'Rollback confirmed on ' + new Date().toISOString()
+    );
+
+    return true;
+  }
+
+  // Validate the current state before making any changes.
+  for (const [id, item] of afterMap) {
+    const current = currentMap.get(id);
+
+    if (!current || !rowsMatch(current.values, item.values)) {
+      throw new Error(
+        'Rollback blocked: record changed after processing: ' + id
+      );
+    }
+  }
+
+  for (const id of createdSet) {
+    if (!currentMap.has(id)) {
+      throw new Error('Created record is missing: ' + id);
+    }
+  }
+
+  for (const id of deletedSet) {
+    if (currentMap.has(id)) {
+      throw new Error(
+        'Rollback blocked: deleted record ID now exists: ' + id
+      );
+    }
+  }
+
+  // Build the restored data in memory.
+  const finalRows = [];
+
+  for (let i = 1; i < currentData.length; i++) {
+    const row = currentData[i];
+    const id = String(row[0] || '').trim();
+
+    if (id && createdSet.has(id)) continue;
+
+    finalRows.push(row.slice());
+  }
+
+  // Restore modified records.
+  for (const [id, item] of beforeMap) {
+    if (deletedSet.has(id)) continue;
+
+    const index = finalRows.findIndex(
+      row => String(row[0] || '').trim() === id
+    );
+
+    if (index === -1) {
+      throw new Error('Cannot restore changed record: ' + id);
+    }
+
+    finalRows[index] = restoreDates(item.values);
+  }
+
+  // Restore deleted records at their original positions.
+  const deletedImages = beforeImages
+    .filter(item => deletedSet.has(String(item.id).trim()))
+    .sort((a, b) => Number(a.row) - Number(b.row));
+
+  for (const item of deletedImages) {
+    const insertIndex = Math.min(
+      Math.max(0, Number(item.row) - 2),
+      finalRows.length
+    );
+
+    finalRows.splice(
+      insertIndex,
+      0,
+      restoreDates(item.values)
+    );
+  }
+
+  const output = [currentData[0].slice()];
+
+  finalRows.forEach(row => {
+    if (row.length !== 17) {
+      throw new Error('Invalid System Data row width.');
+    }
+
+    output.push(row);
+  });
+
+  const requiredRows = output.length;
+
+  if (requiredRows > systemData.getMaxRows()) {
+    systemData.insertRowsAfter(
+      systemData.getMaxRows(),
+      requiredRows - systemData.getMaxRows()
+    );
+  }
+
+  const writeRows = Math.max(lastRow, requiredRows);
+
+  while (output.length < writeRows) {
+    output.push(Array(17).fill(''));
+  }
+
+  // Mark the operation before changing System Data.
+  log.getRange(logRow, 10).setValue('ROLLBACK_PENDING');
+  log.getRange(logRow, 11).setValue(
+    'Rollback started on ' + new Date().toISOString()
+  );
+  SpreadsheetApp.flush();
+
+  // Restore System Data in one write operation.
+  systemData.getRange(1, 1, writeRows, 17).setValues(output);
+  SpreadsheetApp.flush();
+
+  // Confirm the restored state before completing the log.
+  const verifiedData = systemData.getRange(
+    1, 1, writeRows, 17
+  ).getValues();
+
+  const verifiedMap = new Map();
+
+  for (let i = 1; i < verifiedData.length; i++) {
+    const id = String(verifiedData[i][0] || '').trim();
+
+    if (id) {
+      if (verifiedMap.has(id)) {
+        throw new Error('Duplicate ID after restoration: ' + id);
+      }
+
+      verifiedMap.set(id, verifiedData[i]);
+    }
+  }
+
+  for (const id of createdSet) {
+    if (verifiedMap.has(id)) {
+      throw new Error('Created record still exists after rollback: ' + id);
+    }
+  }
+
+  for (const [id, item] of beforeMap) {
+    const restored = verifiedMap.get(id);
+
+    if (!restored || !rowsMatch(restored, item.values)) {
+      throw new Error('Restoration verification failed for: ' + id);
+    }
+  }
+
+  log.getRange(logRow, 10).setValue('ROLLED_BACK');
+  log.getRange(logRow, 11).setValue(
+    'Safely rolled back and verified on ' +
+    new Date().toISOString()
+  );
+
+  return true;
+}
+
+
+
+
+
+
+
+function processTransactionWithVersion(transactionRow) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const transactions = ss.getSheetByName('Transactions');
+  const systemData = ss.getSheetByName('System Data');
+  const log = ss.getSheetByName('Transaction Processing Log');
+
+  if (!transactions || !systemData || !log) {
+    throw new Error('Required sheets are missing.');
+  }
+
+  if (
+    !Number.isInteger(transactionRow) ||
+    transactionRow < 2 ||
+    transactionRow > transactions.getLastRow()
+  ) {
+    throw new Error('Invalid transaction row.');
+  }
+
+  const transaction = transactions
+    .getRange(transactionRow, 1, 1, 8)
+    .getValues()[0];
+
+  const transactionId = String(transaction[7] || '').trim();
+  const type = String(transaction[2] || '').trim().toUpperCase();
+
+  if (!transactionId) {
+    throw new Error('Transaction ID is missing.');
+  }
+
+  if (!['BUY', 'SELL'].includes(type)) {
+    throw new Error('Invalid transaction type.');
+  }
+
+  // Validate the complete transaction history before changing anything.
+  getCalculatedHoldings();
+
+  // Keep backups for recovery if processing fails.
+  const systemDataRows = Math.max(systemData.getLastRow(), 1);
+  const logRows = Math.max(log.getLastRow(), 1);
+
+  const systemDataBackup = systemData
+    .getRange(1, 1, systemDataRows, 17)
+    .getValues();
+
+  const logBackup = log
+    .getRange(1, 1, logRows, 12)
+    .getValues();
+
+  function restoreSheet(sheet, backup, columns) {
+    const currentRows = Math.max(sheet.getLastRow(), 1);
+
+    sheet.getRange(1, 1, currentRows, columns).clearContent();
+
+    if (backup.length > sheet.getMaxRows()) {
+      sheet.insertRowsAfter(
+        sheet.getMaxRows(),
+        backup.length - sheet.getMaxRows()
+      );
+    }
+
+    sheet.getRange(
+      1,
+      1,
+      backup.length,
+      columns
+    ).setValues(backup);
+  }
+
+  try {
+    const logLastRow = log.getLastRow();
+
+    const logData = logLastRow > 1
+      ? log.getRange(2, 1, logLastRow - 1, 12).getValues()
+      : [];
+
+    // Find the latest processing version for this transaction only.
+    let latestTransactionVersion = null;
+
+    for (const row of logData) {
+      if (String(row[1] || '').trim() === transactionId) {
+        latestTransactionVersion = row;
+      }
+    }
+
+    if (latestTransactionVersion) {
+      const latestStatus = String(
+        latestTransactionVersion[9] || ''
+      ).trim();
+
+      if (latestStatus === 'PENDING') {
+        throw new Error(
+          'This transaction has an unfinished processing record. ' +
+          'Manual review is required before continuing.'
+        );
+      }
+
+      if (
+        latestStatus === 'RECORDED' ||
+        latestStatus === 'ROLLBACK_PENDING'
+      ) {
+        rollbackTransactionProcessingVersion(transactionId);
+
+      } else if (latestStatus !== 'ROLLED_BACK') {
+        throw new Error(
+          'Unknown transaction processing status: ' + latestStatus
+        );
+      }
+
+    } else {
+      // Block automatic processing of legacy records without version history.
+      const events = systemData.getDataRange().getValues();
+
+      for (let i = 1; i < events.length; i++) {
+        const linkedId = String(events[i][15] || '').trim();
+
+        if (
+          linkedId === transactionId ||
+          linkedId ===
+            (type === 'SELL' ? 'SELL_TX_' : 'BUY_TX_') +
+            transactionRow
+        ) {
+          throw new Error(
+            'This transaction has older processing records without ' +
+            'rollback history. Automatic editing is blocked.'
+          );
+        }
+      }
+    }
+
+    const beforeState =
+      captureTransactionProcessingState(transactionRow);
+
+    if (type === 'SELL') {
+      processSellTransaction(transactionRow);
+    } else {
+      processBuyTransaction(transactionRow);
+    }
+
+    syncDividendBuyOrders();
+    syncSellReservations();
+
+    const comparison =
+      compareTransactionProcessingState(beforeState);
+
+    saveTransactionProcessingVersion(
+      beforeState,
+      comparison,
+      type,
+      'Transaction processed with version tracking.'
+    );
+
+    updateHoldings();
+    updateDashboard();
+    updateToDo();
+
+    return true;
+
+  } catch (error) {
+    try {
+      restoreSheet(systemData, systemDataBackup, 17);
+      restoreSheet(log, logBackup, 12);
+
+    } catch (restoreError) {
+      throw new Error(
+        'PROCESSING FAILED: ' + error.message +
+        ' | RECOVERY ALSO FAILED: ' + restoreError.message +
+        '. Do not edit or process transactions until the data is checked.'
+      );
+    }
+
+    throw new Error(
+      'Processing failed. Previous System Data and processing log ' +
+      'were restored. Original error: ' + error.message
+    );
+  }
+}
+
+
