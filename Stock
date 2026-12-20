@@ -1,3 +1,4 @@
+
 function setupSystem() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   ss.setSpreadsheetTimeZone('Asia/Riyadh');
@@ -1247,6 +1248,7 @@ function setupToDo() {
 }
 
 
+
 function updateToDo() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
@@ -1256,23 +1258,63 @@ function updateToDo() {
     throw new Error('Required sheet not found.');
   }
 
+  // Keep existing manual priority order.
+  const existingSellOrder = [];
+  const existingBuyOrder = [];
+
+  if (todo.getLastRow() >= 3) {
+    const oldSell = todo.getRange(
+      3, 1, todo.getLastRow() - 2, 7
+    ).getValues();
+
+    const oldBuy = todo.getRange(
+      3, 9, todo.getLastRow() - 2, 5
+    ).getValues();
+
+    oldSell.forEach(row => {
+      const symbol = String(row[0] || '').trim().toUpperCase();
+      if (symbol && !existingSellOrder.includes(symbol)) {
+        existingSellOrder.push(symbol);
+      }
+    });
+
+    oldBuy.forEach(row => {
+      const symbol = String(row[0] || '').trim().toUpperCase();
+      if (symbol && !existingBuyOrder.includes(symbol)) {
+        existingBuyOrder.push(symbol);
+      }
+    });
+  }
+
   const events = systemData.getDataRange().getValues();
+
   const sellOrders = new Map();
   const buyOrders = new Map();
 
   for (let i = 1; i < events.length; i++) {
     const row = events[i];
 
-    const eventType = String(row[3] || '').trim().toUpperCase();
-    const symbol = String(row[4] || '').trim().toUpperCase();
-    const status = String(row[14] || '').trim().toUpperCase();
+    const eventType = String(row[3] || '')
+      .trim()
+      .toUpperCase();
+
+    const symbol = String(row[4] || '')
+      .trim()
+      .toUpperCase();
+
+    const status = String(row[14] || '')
+      .trim()
+      .toUpperCase();
+
     const remainingQty = Number(row[10]) || 0;
 
     if (
+      !symbol ||
       remainingQty <= 0 ||
-      !['PENDING', 'PARTIAL'].includes(status) ||
-      !symbol
-    ) continue;
+      !['PENDING', 'PARTIAL'].includes(status)
+    ) {
+      continue;
+    }
 
     if (eventType === 'SELL_RESERVATION') {
       sellOrders.set(
@@ -1291,15 +1333,39 @@ function updateToDo() {
     }
   }
 
+  function orderedSymbols(existingOrder, currentMap) {
+    const result = existingOrder.filter(
+      symbol => currentMap.has(symbol)
+    );
+
+    for (const symbol of currentMap.keys()) {
+      if (!result.includes(symbol)) {
+        result.push(symbol);
+      }
+    }
+
+    return result;
+  }
+
+  const sellSymbols = orderedSymbols(
+    existingSellOrder,
+    sellOrders
+  );
+
+  const buySymbols = orderedSymbols(
+    existingBuyOrder,
+    buyOrders
+  );
+
   const sellRows = [];
 
-  for (const [symbol, quantity] of sellOrders) {
+  for (const symbol of sellSymbols) {
     const stats = getDailyPriceStats(symbol);
 
     sellRows.push([
       symbol,
       getStockName(symbol),
-      quantity,
+      sellOrders.get(symbol),
       stats.currentPrice,
       stats.averageHigh,
       stats.averageHigh * 1.05,
@@ -1309,13 +1375,13 @@ function updateToDo() {
 
   const buyRows = [];
 
-  for (const [symbol, quantity] of buyOrders) {
+  for (const symbol of buySymbols) {
     const stats = getDailyPriceStats(symbol);
 
     buyRows.push([
       symbol,
       getStockName(symbol),
-      quantity,
+      buyOrders.get(symbol),
       stats.currentPrice,
       stats.averageLow
     ]);
@@ -1323,10 +1389,16 @@ function updateToDo() {
 
   setupToDo();
 
-  if (todo.getMaxRows() < 3) {
+  const requiredRows = Math.max(
+    sellRows.length,
+    buyRows.length,
+    1
+  ) + 2;
+
+  if (todo.getMaxRows() < requiredRows) {
     todo.insertRowsAfter(
       todo.getMaxRows(),
-      3 - todo.getMaxRows()
+      requiredRows - todo.getMaxRows()
     );
   }
 
@@ -1336,35 +1408,53 @@ function updateToDo() {
   todo.getRange(3, 9, clearRows, 5).clearContent();
 
   if (sellRows.length > 0) {
-    todo.getRange(3, 1, sellRows.length, 7).setValues(sellRows);
+    todo.getRange(
+      3, 1, sellRows.length, 7
+    ).setValues(sellRows);
   }
 
   if (buyRows.length > 0) {
-    todo.getRange(3, 9, buyRows.length, 5).setValues(buyRows);
+    todo.getRange(
+      3, 9, buyRows.length, 5
+    ).setValues(buyRows);
   }
 
-  todo.getRange('A3:A1000').setNumberFormat('0');
-  todo.getRange('I3:I1000').setNumberFormat('0');
-  todo.getRange('C3:G1000').setNumberFormat('#,##0.00');
-  todo.getRange('K3:M1000').setNumberFormat('#,##0.00');
+  todo.getRange('C3:C1000').setNumberFormat('0');
+  todo.getRange('K3:K1000').setNumberFormat('0');
+
+  todo.getRange('D3:G1000').setNumberFormat('#,##0.00');
+  todo.getRange('L3:M1000').setNumberFormat('#,##0.00');
 }
+
+
 
 function setupSettings() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
 
   let sheet = ss.getSheetByName('Settings');
-  if (!sheet) sheet = ss.insertSheet('Settings');
 
-  sheet.getRange('A1:B2').setValues([
-    ['Setting', 'Value'],
-    ['Commission Rate (Buy/Sell)', 0.0006]
-  ]);
+  if (!sheet) {
+    sheet = ss.insertSheet('Settings');
+  }
 
-  sheet.getRange('B2').setNumberFormat('0.000%');
+  if (sheet.getRange('A1').isBlank()) {
+    sheet.getRange('A1').setValue('Setting');
+  }
+
+  if (sheet.getRange('B1').isBlank()) {
+    sheet.getRange('B1').setValue('Value');
+  }
+
+  if (sheet.getRange('B2').isBlank()) {
+    sheet.getRange('A2').setValue('Commission Rate (Buy/Sell)');
+    sheet.getRange('B2').setValue(0.0008);
+  }
+
+  sheet.getRange('B2').setNumberFormat('0.00%');
   sheet.getRange('A1:B1').setFontWeight('bold');
   sheet.setFrozenRows(1);
-  sheet.autoResizeColumns(1, 2);
 }
+
 
 function setupDividendStocks() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1463,124 +1553,130 @@ function getDailyPriceStats(symbol) {
 }
 
 
+
+
 function getAvailableShares(symbol) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const transactions = ss.getSheetByName('Transactions');
   const systemData = ss.getSheetByName('System Data');
 
-  if (!transactions || !systemData) {
-    throw new Error('Required sheet not found.');
+  if (!systemData) {
+    throw new Error('System Data sheet not found.');
   }
 
-  const targetSymbol = String(symbol || '').trim().toUpperCase();
+  const targetSymbol = String(symbol || '')
+    .trim()
+    .toUpperCase();
 
-  const transactionData = transactions.getDataRange().getValues();
-  const systemDataValues = systemData.getDataRange().getValues();
+  if (!targetSymbol) return 0;
 
-  let quantity = 0;
+  const holdings = getCalculatedHoldings();
+  const holding = holdings[targetSymbol];
 
-  for (let i = 1; i < transactionData.length; i++) {
-    const row = transactionData[i];
-    const rowSymbol = String(row[1] || '').trim().toUpperCase();
+  const ownedQuantity = holding
+    ? Number(holding.quantity) || 0
+    : 0;
 
-    if (rowSymbol !== targetSymbol) continue;
+  const events = systemData.getDataRange().getValues();
+  let reservedQuantity = 0;
 
-    const type = String(row[2] || '').trim().toLowerCase();
-    const qty = Number(row[3]) || 0;
-
-    if (type === 'buy') quantity += qty;
-    if (type === 'sell') quantity -= qty;
-  }
-
-  let reserved = 0;
-
-  for (let i = 1; i < systemDataValues.length; i++) {
-    const row = systemDataValues[i];
-
-    const eventType = String(row[3] || '').trim().toUpperCase();
-    const stockSymbol = String(row[4] || '').trim().toUpperCase();
-    const status = String(row[14] || '').trim().toUpperCase();
-    const remaining = Number(row[10]) || 0;
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
 
     if (
-      eventType === 'SELL_RESERVATION' &&
-      stockSymbol === targetSymbol &&
-      ['PENDING', 'PARTIAL'].includes(status)
+      String(row[3] || '').trim().toUpperCase() !==
+        'SELL_RESERVATION' ||
+      String(row[4] || '').trim().toUpperCase() !==
+        targetSymbol ||
+      !['PENDING', 'PARTIAL'].includes(
+        String(row[14] || '').trim().toUpperCase()
+      )
     ) {
-      reserved += remaining;
+      continue;
     }
+
+    reservedQuantity += Math.max(0, Number(row[10]) || 0);
   }
 
-  return Math.max(0, quantity - reserved);
+  return Math.max(0, ownedQuantity - reservedQuantity);
 }
+
+
+
 
 
 
 function getSellCandidates() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const stocksSheet = ss.getSheetByName('Stocks');
-  const holdingsSheet = ss.getSheetByName('Holdings');
+  const settings = ss.getSheetByName('Settings');
 
-  if (!stocksSheet || !holdingsSheet) {
+  if (!stocksSheet || !settings) {
     throw new Error('Required sheet not found.');
   }
 
   const stocks = stocksSheet.getDataRange().getValues();
-  const holdings = holdingsSheet.getDataRange().getValues();
-
-  const holdingsMap = new Map();
-
-  for (let i = 1; i < holdings.length; i++) {
-    const row = holdings[i];
-    const symbol = String(row[0] || '').trim().toUpperCase();
-
-    if (!symbol) continue;
-
-    holdingsMap.set(symbol, {
-      name: row[1],
-      quantity: Number(row[2]) || 0,
-      averageBuyPrice: Number(row[3]) || 0
-    });
-  }
+  const holdings = getCalculatedHoldings();
+  const dividendStocks = getDividendStockSymbols();
+  const feeRate = Number(settings.getRange('B2').getValue()) || 0;
 
   const candidates = [];
 
   for (let i = 1; i < stocks.length; i++) {
     const row = stocks[i];
-    const symbol = String(row[0] || '').trim().toUpperCase();
 
-    if (!symbol || row[3] === true || String(row[3]).toUpperCase() === 'TRUE') continue;
+    const symbol = String(row[0] || '')
+      .trim()
+      .toUpperCase();
 
-    const holding = holdingsMap.get(symbol);
+    if (!symbol || dividendStocks.has(symbol)) continue;
+
+    const holding = holdings[symbol];
+
     if (!holding || holding.quantity <= 0) continue;
 
     const available = getAvailableShares(symbol);
+
     if (available <= 0) continue;
 
+    const averageBuyPrice =
+      Number(holding.averageBuyPrice) || 0;
+
     const stats = getDailyPriceStats(symbol);
+    const currentPrice = Number(stats.currentPrice) || 0;
 
     if (
-      stats.currentPrice <= 0 ||
-      holding.averageBuyPrice <= 0 ||
-      stats.currentPrice >= holding.averageBuyPrice
-    ) continue;
+      averageBuyPrice <= 0 ||
+      currentPrice <= 0 ||
+      currentPrice >= averageBuyPrice
+    ) {
+      continue;
+    }
+
+    const estimatedLossPerShare =
+      averageBuyPrice - currentPrice +
+      currentPrice * feeRate;
 
     candidates.push({
       symbol: symbol,
-      name: holding.name,
-      quantity: Math.min(available, holding.quantity),
-      currentPrice: stats.currentPrice,
-      averageBuyPrice: holding.averageBuyPrice,
+      name: row[1],
+      quantity: available,
+      currentPrice: currentPrice,
+      averageBuyPrice: averageBuyPrice,
+      estimatedLossPerShare: estimatedLossPerShare,
       averageHigh: stats.averageHigh,
-      averageLow: stats.averageLow,
-      lossPercent:
-        (holding.averageBuyPrice - stats.currentPrice) /
-        holding.averageBuyPrice
+      averageLow: stats.averageLow
     });
   }
 
-  return candidates.sort((a, b) => a.lossPercent - b.lossPercent);
+  candidates.sort((a, b) =>
+    a.estimatedLossPerShare - b.estimatedLossPerShare
+  );
+
+  return candidates;
 }
+
+
+
 
 
 
@@ -1596,13 +1692,77 @@ function getSellReservationPlan() {
 
   const events = systemData.getDataRange().getValues();
   const candidates = getSellCandidates();
+  const dividendAmounts = getDividendAmounts();
 
   const availableBySymbol = new Map(
     candidates.map(item => [item.symbol, item.quantity])
   );
 
-  // اكتشاف الحجوزات النشطة سواء كانت مرتبطة بمعرف الأمر
-  // أو كانت من السجلات القديمة التي لا تحتوي على رابط.
+  const averageCostCache = new Map();
+  const realizedLossByTarget = {};
+
+  // Calculate actual losses already realized through dividend sales.
+  for (let i = 1; i < events.length; i++) {
+    const row = events[i];
+
+    if (
+      String(row[3] || '').trim().toUpperCase() !==
+      'DIVIDEND_SELL'
+    ) {
+      continue;
+    }
+
+    const targetSymbol = String(row[5] || '')
+      .trim()
+      .toUpperCase();
+
+    const sellSymbol = String(row[4] || '')
+      .trim()
+      .toUpperCase();
+
+    const transactionRow = Number(row[7]) || 0;
+    const quantity = Number(row[8]) || 0;
+    const gross = Number(row[11]) || 0;
+    const fees = Number(row[12]) || 0;
+
+    if (
+      !targetSymbol ||
+      !sellSymbol ||
+      transactionRow < 2 ||
+      quantity <= 0
+    ) {
+      continue;
+    }
+
+    const cacheKey = transactionRow + '|' + sellSymbol;
+
+    let averageCost;
+
+    if (averageCostCache.has(cacheKey)) {
+      averageCost = averageCostCache.get(cacheKey);
+    } else {
+      averageCost = getAverageBuyCostBeforeTransaction(
+        transactionRow,
+        sellSymbol
+      );
+
+      averageCostCache.set(cacheKey, averageCost);
+    }
+
+    if (averageCost <= 0) continue;
+
+    const actualNetProceeds = gross - fees;
+    const actualLoss = Math.max(
+      0,
+      averageCost * quantity - actualNetProceeds
+    );
+
+    realizedLossByTarget[targetSymbol] =
+      (realizedLossByTarget[targetSymbol] || 0) +
+      actualLoss;
+  }
+
+  // Detect existing active reservations, including legacy records.
   const ordersWithReservations = new Set();
   const targetsWithReservations = new Set();
 
@@ -1610,7 +1770,8 @@ function getSellReservationPlan() {
     const row = events[i];
 
     if (
-      String(row[3] || '').trim().toUpperCase() !== 'SELL_RESERVATION' ||
+      String(row[3] || '').trim().toUpperCase() !==
+        'SELL_RESERVATION' ||
       !['PENDING', 'PARTIAL'].includes(
         String(row[14] || '').trim().toUpperCase()
       ) ||
@@ -1620,20 +1781,17 @@ function getSellReservationPlan() {
     }
 
     const orderId = String(row[15] || '').trim();
-    const targetSymbol = String(row[5] || '').trim().toUpperCase();
+    const targetSymbol = String(row[5] || '')
+      .trim()
+      .toUpperCase();
 
-    if (orderId) {
-      ordersWithReservations.add(orderId);
-    }
-
-    if (targetSymbol) {
-      targetsWithReservations.add(targetSymbol);
-    }
+    if (orderId) ordersWithReservations.add(orderId);
+    if (targetSymbol) targetsWithReservations.add(targetSymbol);
   }
 
   const plan = [];
 
-  // معالجة أوامر التوزيعات من الأقدم إلى الأحدث.
+  // Process dividend buy orders from oldest to newest.
   for (let i = 1; i < events.length; i++) {
     const order = events[i];
 
@@ -1649,7 +1807,9 @@ function getSellReservationPlan() {
     }
 
     const orderId = String(order[0] || '').trim();
-    const targetSymbol = String(order[4] || '').trim().toUpperCase();
+    const targetSymbol = String(order[4] || '')
+      .trim()
+      .toUpperCase();
 
     if (
       !orderId ||
@@ -1660,48 +1820,77 @@ function getSellReservationPlan() {
       continue;
     }
 
-    let remainingBudget = Number(order[13]) || 0;
+    // Dividend amount is the loss budget.
+    // Sale proceeds are handled separately by syncDividendBuyOrders.
+    let remainingLossBudget = Math.max(
+      0,
+      (Number(dividendAmounts[targetSymbol]) || 0) -
+      (Number(realizedLossByTarget[targetSymbol]) || 0)
+    );
 
-    if (remainingBudget <= 0) continue;
+    if (remainingLossBudget <= 0) continue;
 
     for (const candidate of candidates) {
-      if (remainingBudget <= 0) break;
+      if (remainingLossBudget <= 0) break;
 
-      if (
-        candidate.symbol === targetSymbol ||
-        candidate.averageBuyPrice <= 0
-      ) {
-        continue;
-      }
+      if (candidate.symbol === targetSymbol) continue;
 
       const available =
         availableBySymbol.get(candidate.symbol) || 0;
 
       if (available <= 0) continue;
 
-      if (candidate.averageBuyPrice > remainingBudget) continue;
+      const lossPerShare = candidate.estimatedLossPerShare;
 
-      const quantity = Math.min(
+      if (lossPerShare <= 0) continue;
+
+      let quantity = Math.min(
         available,
-        Math.floor(remainingBudget / candidate.averageBuyPrice)
+        Math.floor(
+          (remainingLossBudget + 0.00000001) / lossPerShare
+        )
       );
 
       if (quantity < 1) continue;
 
-      const estimatedCost =
-        quantity * candidate.averageBuyPrice;
+      let gross = quantity * candidate.currentPrice;
+      let fees = calculateEstimatedFee(gross);
+      let proceeds = gross - fees;
+
+      let estimatedLoss =
+        quantity * candidate.averageBuyPrice - proceeds;
+
+      // Protect against fee rounding pushing the loss over budget.
+      while (
+        quantity > 0 &&
+        estimatedLoss > remainingLossBudget + 0.005
+      ) {
+        quantity--;
+
+        gross = quantity * candidate.currentPrice;
+        fees = calculateEstimatedFee(gross);
+        proceeds = gross - fees;
+
+        estimatedLoss =
+          quantity * candidate.averageBuyPrice - proceeds;
+      }
+
+      if (quantity < 1 || estimatedLoss <= 0) continue;
 
       plan.push({
         orderId: orderId,
         sellSymbol: candidate.symbol,
         targetSymbol: targetSymbol,
         quantity: quantity,
-        estimatedCost: estimatedCost,
-        estimatedProceeds:
-          quantity * candidate.currentPrice
+        estimatedCost: quantity * candidate.averageBuyPrice,
+        estimatedProceeds: proceeds,
+        estimatedLoss: estimatedLoss
       });
 
-      remainingBudget -= estimatedCost;
+      remainingLossBudget = Math.max(
+        0,
+        remainingLossBudget - estimatedLoss
+      );
 
       availableBySymbol.set(
         candidate.symbol,
@@ -1716,6 +1905,9 @@ function getSellReservationPlan() {
 
 
 
+
+
+
 function syncSellReservations() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('System Data');
@@ -1724,195 +1916,234 @@ function syncSellReservations() {
     throw new Error('System Data sheet not found.');
   }
 
-  const events = sheet.getDataRange().getValues();
-  const existingReservations = new Map();
-  const releasedRows = [];
-  let changed = 0;
+  const originalLastRow = Math.max(sheet.getLastRow(), 1);
+  const backup = sheet
+    .getRange(1, 1, originalLastRow, 17)
+    .getValues();
 
-  // Save active linked reservations before temporarily releasing them.
-  for (let i = 1; i < events.length; i++) {
-    const row = events[i];
+  function restoreBackup() {
+    const currentRows = Math.max(sheet.getLastRow(), 1);
 
-    if (
-      String(row[3] || '').trim().toUpperCase() !==
-      'SELL_RESERVATION'
-    ) continue;
+    sheet.getRange(
+      1, 1, currentRows, 17
+    ).clearContent();
 
-    const status = String(row[14] || '').trim().toUpperCase();
-
-    if (!['PENDING', 'PARTIAL'].includes(status)) continue;
-
-    const orderId = String(row[15] || '').trim();
-
-    if (!orderId) continue;
-
-    const sellSymbol = String(row[4] || '').trim().toUpperCase();
-    const key = orderId + '|' + sellSymbol;
-    const rowNumber = i + 1;
-
-    if (!existingReservations.has(key)) {
-      existingReservations.set(key, []);
+    if (backup.length > sheet.getMaxRows()) {
+      sheet.insertRowsAfter(
+        sheet.getMaxRows(),
+        backup.length - sheet.getMaxRows()
+      );
     }
 
-    existingReservations.get(key).push({
-      rowNumber: rowNumber,
-      allocated: Number(row[9]) || 0,
-      gross: Number(row[11]) || 0,
-      fees: Number(row[12]) || 0,
-      net: Number(row[13]) || 0
-    });
+    sheet.getRange(
+      1, 1, backup.length, 17
+    ).setValues(backup);
 
-    releasedRows.push({
-      rowNumber: rowNumber,
-      remaining: row[10],
-      status: row[14],
-      notes: row[16]
-    });
+    SpreadsheetApp.flush();
   }
-
-  // Temporarily release linked reservations.
-  for (const item of releasedRows) {
-    sheet.getRange(item.rowNumber, 11).setValue(0);
-    sheet.getRange(item.rowNumber, 15).setValue('CANCELLED');
-    sheet.getRange(item.rowNumber, 17).setValue(
-      'Temporarily released for recalculation.'
-    );
-  }
-
-  let plan;
 
   try {
-    plan = getSellReservationPlan();
-  } catch (error) {
-    // Restore original reservations if recalculation fails.
-    for (const item of releasedRows) {
-      sheet.getRange(item.rowNumber, 11).setValue(item.remaining);
-      sheet.getRange(item.rowNumber, 15).setValue(item.status);
-      sheet.getRange(item.rowNumber, 17).setValue(item.notes);
+    const events = sheet.getDataRange().getValues();
+
+    const existingReservations = new Map();
+    const releasedRows = [];
+
+    let changed = 0;
+
+    for (let i = 1; i < events.length; i++) {
+      const row = events[i];
+
+      if (
+        String(row[3] || '').trim().toUpperCase() !==
+        'SELL_RESERVATION'
+      ) {
+        continue;
+      }
+
+      const status = String(row[14] || '')
+        .trim()
+        .toUpperCase();
+
+      if (!['PENDING', 'PARTIAL'].includes(status)) continue;
+
+      const orderId = String(row[15] || '').trim();
+
+      if (!orderId) continue;
+
+      const sellSymbol = String(row[4] || '')
+        .trim()
+        .toUpperCase();
+
+      const key = orderId + '|' + sellSymbol;
+      const rowNumber = i + 1;
+
+      if (!existingReservations.has(key)) {
+        existingReservations.set(key, []);
+      }
+
+      existingReservations.get(key).push({
+        rowNumber: rowNumber,
+        allocated: Number(row[9]) || 0,
+        gross: Number(row[11]) || 0,
+        fees: Number(row[12]) || 0,
+        net: Number(row[13]) || 0
+      });
+
+      releasedRows.push({
+        rowNumber: rowNumber
+      });
     }
 
-    throw error;
-  }
+    // Release linked reservations temporarily.
+    for (const item of releasedRows) {
+      sheet.getRange(item.rowNumber, 11).setValue(0);
+      sheet.getRange(item.rowNumber, 15).setValue('CANCELLED');
+      sheet.getRange(item.rowNumber, 17).setValue(
+        'Temporarily released for recalculation.'
+      );
+    }
 
-  const plannedKeys = new Set();
-  const newRows = [];
-  const now = new Date();
+    SpreadsheetApp.flush();
 
-  for (const item of plan) {
-    const key = item.orderId + '|' + item.sellSymbol;
+    const plan = getSellReservationPlan();
 
-    if (plannedKeys.has(key)) continue;
-    plannedKeys.add(key);
+    const plannedKeys = new Set();
+    const newRows = [];
+    const now = new Date();
 
-    const oldRows = existingReservations.get(key) || [];
+    for (const item of plan) {
+      const key = item.orderId + '|' + item.sellSymbol;
 
-    const totalAllocated = oldRows.reduce(
-      (sum, old) => sum + old.allocated, 0
-    );
+      if (plannedKeys.has(key)) continue;
+      plannedKeys.add(key);
 
-    const totalGross = oldRows.reduce(
-      (sum, old) => sum + old.gross, 0
-    );
+      const oldRows = existingReservations.get(key) || [];
 
-    const totalFees = oldRows.reduce(
-      (sum, old) => sum + old.fees, 0
-    );
-
-    const totalNet = oldRows.reduce(
-      (sum, old) => sum + old.net, 0
-    );
-
-    const remaining = item.quantity;
-
-    if (oldRows.length > 0) {
-      const mainRow = oldRows[0].rowNumber;
-
-      sheet.getRange(mainRow, 9, 1, 7).setValues([[
-        totalAllocated + remaining,
-        totalAllocated,
-        remaining,
-        totalGross,
-        totalFees,
-        totalNet,
-        remaining > 0
-          ? (totalAllocated > 0 ? 'PARTIAL' : 'PENDING')
-          : 'COMPLETED'
-      ]]);
-
-      sheet.getRange(mainRow, 16).setValue(item.orderId);
-      sheet.getRange(mainRow, 17).setValue(
-        'Rebalanced. Estimated cost: ' +
-        item.estimatedCost.toFixed(2) +
-        '; estimated net proceeds: ' +
-        item.estimatedProceeds.toFixed(2)
+      const totalAllocated = oldRows.reduce(
+        (sum, old) => sum + old.allocated, 0
       );
 
-      // Cancel duplicate rows without deleting their history.
-      for (let i = 1; i < oldRows.length; i++) {
-        const duplicateRow = oldRows[i].rowNumber;
+      const totalGross = oldRows.reduce(
+        (sum, old) => sum + old.gross, 0
+      );
 
-        sheet.getRange(duplicateRow, 11).setValue(0);
-        sheet.getRange(duplicateRow, 15).setValue('CANCELLED');
-        sheet.getRange(duplicateRow, 17).setValue(
-          'Cancelled: duplicate reservation consolidated.'
+      const totalFees = oldRows.reduce(
+        (sum, old) => sum + old.fees, 0
+      );
+
+      const totalNet = oldRows.reduce(
+        (sum, old) => sum + old.net, 0
+      );
+
+      const remaining = item.quantity;
+
+      if (oldRows.length > 0) {
+        const mainRow = oldRows[0].rowNumber;
+
+        sheet.getRange(mainRow, 9, 1, 7).setValues([[
+          totalAllocated + remaining,
+          totalAllocated,
+          remaining,
+          totalGross,
+          totalFees,
+          totalNet,
+          remaining > 0
+            ? (totalAllocated > 0 ? 'PARTIAL' : 'PENDING')
+            : 'COMPLETED'
+        ]]);
+
+        sheet.getRange(mainRow, 16).setValue(item.orderId);
+
+        sheet.getRange(mainRow, 17).setValue(
+          'Rebalanced. Estimated loss: ' +
+          item.estimatedLoss.toFixed(2) +
+          '; estimated net proceeds: ' +
+          item.estimatedProceeds.toFixed(2)
         );
+
+        for (let i = 1; i < oldRows.length; i++) {
+          const duplicateRow = oldRows[i].rowNumber;
+
+          sheet.getRange(duplicateRow, 11).setValue(0);
+          sheet.getRange(duplicateRow, 15).setValue('CANCELLED');
+          sheet.getRange(duplicateRow, 17).setValue(
+            'Cancelled: duplicate reservation consolidated.'
+          );
+        }
+
+      } else {
+        newRows.push([
+          Utilities.getUuid(),
+          now,
+          now,
+          'SELL_RESERVATION',
+          item.sellSymbol,
+          item.targetSymbol,
+          'AUTO',
+          '',
+          remaining,
+          0,
+          remaining,
+          0,
+          0,
+          0,
+          'PENDING',
+          item.orderId,
+          'Estimated loss: ' +
+            item.estimatedLoss.toFixed(2) +
+            '; estimated net proceeds: ' +
+            item.estimatedProceeds.toFixed(2)
+        ]);
       }
 
       changed++;
-    } else {
-      newRows.push([
-        Utilities.getUuid(),
-        now,
-        now,
-        'SELL_RESERVATION',
-        item.sellSymbol,
-        item.targetSymbol,
-        'AUTO',
-        '',
-        remaining,
-        0,
-        remaining,
-        0,
-        0,
-        0,
-        'PENDING',
-        item.orderId,
-        'Estimated cost: ' +
-          item.estimatedCost.toFixed(2) +
-          '; estimated net proceeds: ' +
-          item.estimatedProceeds.toFixed(2)
-      ]);
-
-      changed++;
     }
-  }
 
-  // Cancel reservations that are no longer required.
-  for (const [key, oldRows] of existingReservations.entries()) {
-    if (plannedKeys.has(key)) continue;
+    // Cancel reservations that are no longer required.
+    for (const [key, oldRows] of existingReservations.entries()) {
+      if (plannedKeys.has(key)) continue;
 
-    for (const old of oldRows) {
-      sheet.getRange(old.rowNumber, 11).setValue(0);
-      sheet.getRange(old.rowNumber, 15).setValue('CANCELLED');
-      sheet.getRange(old.rowNumber, 17).setValue(
-        'Cancelled: no longer required by recalculated plan.'
+      for (const old of oldRows) {
+        sheet.getRange(old.rowNumber, 11).setValue(0);
+        sheet.getRange(old.rowNumber, 15).setValue('CANCELLED');
+        sheet.getRange(old.rowNumber, 17).setValue(
+          'Cancelled: no longer required by recalculated plan.'
+        );
+
+        changed++;
+      }
+    }
+
+    if (newRows.length > 0) {
+      sheet.getRange(
+        sheet.getLastRow() + 1,
+        1,
+        newRows.length,
+        17
+      ).setValues(newRows);
+    }
+
+    SpreadsheetApp.flush();
+
+    return changed;
+
+  } catch (error) {
+    try {
+      restoreBackup();
+    } catch (restoreError) {
+      throw new Error(
+        'Sell reservation sync failed: ' + error.message +
+        ' | Restore failed: ' + restoreError.message
       );
-
-      changed++;
     }
-  }
 
-  if (newRows.length > 0) {
-    sheet.getRange(
-      sheet.getLastRow() + 1,
-      1,
-      newRows.length,
-      17
-    ).setValues(newRows);
+    throw new Error(
+      'Sell reservation sync failed. Previous data restored: ' +
+      error.message
+    );
   }
-
-  return changed;
 }
+
 
 
 
@@ -2563,13 +2794,13 @@ function processSellTransaction(transactionRow) {
 
 
 
+
 function processBuyTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
   const systemData = ss.getSheetByName('System Data');
-  const settings = ss.getSheetByName('Settings');
 
-  if (!transactions || !systemData || !settings) {
+  if (!transactions || !systemData) {
     throw new Error('Required sheet not found.');
   }
 
@@ -2583,14 +2814,19 @@ function processBuyTransaction(transactionRow) {
   const price = Number(row[4]) || 0;
   const gross = quantity * price;
 
-  if (type !== 'BUY' || !symbol || quantity <= 0 || gross <= 0) {
+  if (
+    type !== 'BUY' ||
+    !symbol ||
+    quantity <= 0 ||
+    price <= 0
+  ) {
     return 0;
   }
 
   const transactionId = String(row[7] || '').trim();
 
   if (!transactionId) {
-    throw new Error('Transaction ID missing. Run setupTransactionIDs first.');
+    throw new Error('Transaction ID missing.');
   }
 
   const enteredFees = Number(row[6]) || 0;
@@ -2617,9 +2853,18 @@ function processBuyTransaction(transactionRow) {
   for (let i = 1; i < events.length; i++) {
     const event = events[i];
 
-    const eventType = String(event[3] || '').trim().toUpperCase();
-    const orderSymbol = String(event[4] || '').trim().toUpperCase();
-    const status = String(event[14] || '').trim().toUpperCase();
+    const eventType = String(event[3] || '')
+      .trim()
+      .toUpperCase();
+
+    const orderSymbol = String(event[4] || '')
+      .trim()
+      .toUpperCase();
+
+    const status = String(event[14] || '')
+      .trim()
+      .toUpperCase();
+
     const remaining = Number(event[10]) || 0;
 
     if (
@@ -2633,9 +2878,11 @@ function processBuyTransaction(transactionRow) {
 
     orders.push({
       row: i + 1,
-      eventType,
-      targetSymbol: String(event[5] || '').trim().toUpperCase(),
-      remaining,
+      eventType: eventType,
+      targetSymbol: String(event[5] || '')
+        .trim()
+        .toUpperCase(),
+      remaining: remaining,
       allocated: Number(event[9]) || 0,
       gross: Number(event[11]) || 0,
       fees: Number(event[12]) || 0,
@@ -2646,32 +2893,73 @@ function processBuyTransaction(transactionRow) {
   orders.sort((a, b) => a.row - b.row);
 
   let remainingBought = quantity;
+
   const now = new Date();
   const newEvents = [];
 
   for (const order of orders) {
     if (remainingBought <= 0) break;
 
-    const allocatedNow = Math.min(
+    let allocatedNow = Math.min(
       remainingBought,
       order.remaining
     );
+
+    // Dividend-funded purchases cannot exceed reserved cash.
+    if (order.eventType === 'DIVIDEND_BUY_ORDER') {
+      const unitCost = (gross + fees) / quantity;
+
+      const affordable = unitCost > 0
+        ? Math.floor(
+            (order.reservedCash + 0.005) / unitCost
+          )
+        : 0;
+
+      allocatedNow = Math.min(
+        allocatedNow,
+        affordable
+      );
+    }
+
+    if (allocatedNow <= 0) continue;
 
     const ratio = allocatedNow / quantity;
     const allocatedGross = gross * ratio;
     const allocatedFees = fees * ratio;
     const allocatedCost = allocatedGross + allocatedFees;
+
+    // Final exact cash check.
+    if (
+      order.eventType === 'DIVIDEND_BUY_ORDER' &&
+      allocatedCost > order.reservedCash + 0.005
+    ) {
+      allocatedNow--;
+
+      if (allocatedNow <= 0) continue;
+    }
+
+    const finalRatio = allocatedNow / quantity;
+    const finalGross = gross * finalRatio;
+    const finalFees = fees * finalRatio;
+    const finalCost = finalGross + finalFees;
+
     const newRemaining = order.remaining - allocatedNow;
 
-    const newReserve = order.eventType === 'DIVIDEND_BUY_ORDER'
-      ? Math.max(0, order.reservedCash - allocatedCost)
-      : 0;
+    const newReserve =
+      order.eventType === 'DIVIDEND_BUY_ORDER'
+        ? Math.max(
+            0,
+            Math.round(
+              (order.reservedCash - finalCost) * 100
+            ) / 100
+          )
+        : 0;
 
     systemData.getRange(order.row, 10, 1, 6).setValues([[
       order.allocated + allocatedNow,
       newRemaining,
-      order.gross + allocatedGross,
-      order.fees + allocatedFees,
+      order.gross + finalGross,
+      order.fees + finalFees,
       newReserve,
       newRemaining <= 0 ? 'COMPLETED' : 'PARTIAL'
     ]]);
@@ -2689,9 +2977,9 @@ function processBuyTransaction(transactionRow) {
         allocatedNow,
         allocatedNow,
         0,
-        allocatedGross,
-        allocatedFees,
-        allocatedCost,
+        finalGross,
+        finalFees,
+        finalCost,
         'COMPLETED',
         transactionId,
         'Dividend-funded buy'
@@ -2730,6 +3018,7 @@ function processBuyTransaction(transactionRow) {
 
   return quantity - remainingBought;
 }
+
 
 function setupTransactionIDs() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -4194,4 +4483,54 @@ function processTransactionWithVersion(transactionRow) {
   }
 }
 
+
+function getAverageBuyCostBeforeTransaction(transactionRow, symbol) {
+  const targetSymbol = String(symbol || '')
+    .trim()
+    .toUpperCase();
+
+  const transactions = getSortedTransactions();
+
+  const currentIndex = transactions.findIndex(
+    tx => tx.row === transactionRow
+  );
+
+  if (currentIndex < 0) {
+    throw new Error(
+      'Transaction not found: row ' + transactionRow
+    );
+  }
+
+  let quantity = 0;
+  let totalCost = 0;
+
+  for (let i = 0; i < currentIndex; i++) {
+    const tx = transactions[i];
+
+    if (tx.symbol !== targetSymbol) continue;
+
+    const amounts = getTransactionAmounts(tx);
+
+    if (tx.type === 'buy') {
+      quantity += tx.quantity;
+      totalCost += amounts.totalCost;
+
+    } else if (tx.type === 'sell') {
+      if (quantity <= 0) continue;
+
+      const sold = Math.min(tx.quantity, quantity);
+      const averageCost = totalCost / quantity;
+
+      totalCost -= averageCost * sold;
+      quantity -= sold;
+    }
+
+    if (quantity < 0.00000001) {
+      quantity = 0;
+      totalCost = 0;
+    }
+  }
+
+  return quantity > 0 ? totalCost / quantity : 0;
+}
 
