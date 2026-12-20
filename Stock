@@ -170,6 +170,7 @@ function setupSystem() {
 }
 
 
+
 function updateDailyPrices() {
   const lock = LockService.getScriptLock();
 
@@ -235,7 +236,7 @@ function updateDailyPrices() {
       return Utilities.formatDate(date, timezone, 'yyyy-MM-dd');
     }
 
-    // Remove old duplicates in one batch.
+    // Remove old duplicates.
     // Keep the last occurrence of each Date + Symbol.
     const lastRow = pricesSheet.getLastRow();
     let existingData = [];
@@ -320,11 +321,22 @@ function updateDailyPrices() {
         const url = BASE_URL + '/quote/' +
           encodeURIComponent(symbol) + '/';
 
-        const response = UrlFetchApp.fetch(url, {
+        let response = UrlFetchApp.fetch(url, {
           method: 'get',
           headers: { 'X-API-Key': API_KEY },
           muteHttpExceptions: true
         });
+
+        // Retry once only when API returns 429.
+        if (response.getResponseCode() === 429) {
+          Utilities.sleep(15000);
+
+          response = UrlFetchApp.fetch(url, {
+            method: 'get',
+            headers: { 'X-API-Key': API_KEY },
+            muteHttpExceptions: true
+          });
+        }
 
         if (response.getResponseCode() !== 200) {
           throw new Error(
@@ -370,6 +382,9 @@ function updateDailyPrices() {
           new Date(), symbol, 'Error', error.message
         ]);
       }
+
+      // Wait 10 seconds before the next stock request.
+      Utilities.sleep(10000);
     });
 
     formatDailyPrices();
@@ -382,6 +397,7 @@ function updateDailyPrices() {
     lock.releaseLock();
   }
 }
+
 
 
 function updateDashboard() {
