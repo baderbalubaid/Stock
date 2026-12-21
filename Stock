@@ -1715,6 +1715,7 @@ function getSellCandidates() {
 
 
 
+
 function getSellReservationPlan() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
@@ -1728,10 +1729,9 @@ function getSellReservationPlan() {
   const dividends = getDividendAmounts();
 
   const soldCostBasisByTarget = {};
-  const soldSymbolsByTarget = {};
 
   // احتساب تكلفة الأسهم التي تم بيعها فعلياً
-  // وتخصيص حصيلتها لنفس سهم التوزيعات.
+  // وتخصيص تكلفتها لنفس سهم التوزيعات.
   for (let i = 1; i < events.length; i++) {
     const row = events[i];
 
@@ -1760,12 +1760,6 @@ function getSellReservationPlan() {
 
     soldCostBasisByTarget[target] =
       (soldCostBasisByTarget[target] || 0) + costBasis;
-
-    if (!soldSymbolsByTarget[target]) {
-      soldSymbolsByTarget[target] = new Set();
-    }
-
-    soldSymbolsByTarget[target].add(sellSymbol);
   }
 
   const availableBySymbol = new Map(
@@ -1809,14 +1803,9 @@ function getSellReservationPlan() {
 
     if (remainingBudget <= 0) continue;
 
-    const alreadySold = soldSymbolsByTarget[target] || new Set();
-
     for (const candidate of candidates) {
       if (remainingBudget <= 0) break;
       if (candidate.symbol === target) continue;
-
-      // لا نكرر البيع من نفس السهم لنفس هدف التوزيعات.
-      if (alreadySold.has(candidate.symbol)) continue;
 
       const available = Number(
         availableBySymbol.get(candidate.symbol)
@@ -1841,18 +1830,15 @@ function getSellReservationPlan() {
 
       const allocatedCostBasis = quantity * averageCost;
 
-      // تقدير الخسارة الفعلية للعرض فقط.
-      const estimatedLoss =
-        quantity * (averageCost - candidate.currentPrice) +
-        calculateEstimatedFee(
-          quantity * candidate.currentPrice
-        );
-
       const grossProceeds =
         quantity * candidate.currentPrice;
 
       const estimatedFees =
         calculateEstimatedFee(grossProceeds);
+
+      const estimatedLoss =
+        quantity * (averageCost - candidate.currentPrice) +
+        estimatedFees;
 
       plan.push({
         orderId,
@@ -1863,7 +1849,7 @@ function getSellReservationPlan() {
         estimatedProceeds: grossProceeds - estimatedFees
       });
 
-      // خصم تكلفة الأسهم التاريخية من ميزانية التوزيعات.
+      // خصم تكلفة الأسهم التاريخية من الميزانية.
       remainingBudget = Math.max(
         0,
         remainingBudget - allocatedCostBasis
@@ -1871,6 +1857,7 @@ function getSellReservationPlan() {
 
       budgetByTarget[target] = remainingBudget;
 
+      // منع حجز نفس الأسهم لأكثر من أمر بيع.
       availableBySymbol.set(
         candidate.symbol,
         available - quantity
@@ -1882,11 +1869,15 @@ function getSellReservationPlan() {
 }
 
 
+
+
 function syncSellReservations() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('System Data');
 
-  if (!sheet) throw new Error('System Data sheet not found.');
+  if (!sheet) {
+    throw new Error('System Data sheet not found.');
+  }
 
   const lock = LockService.getDocumentLock();
 
@@ -1903,17 +1894,22 @@ function syncSellReservations() {
     const existing = new Map();
     const legacyRows = [];
 
+    // تجميع الحجوزات النشطة حسب رقم الأمر والسهم.
     for (let i = 1; i < backup.length; i++) {
       const row = backup[i];
 
       if (
         String(row[3] || '').trim().toUpperCase() !==
         'SELL_RESERVATION'
-      ) continue;
+      ) {
+        continue;
+      }
 
       if (!['PENDING', 'PARTIAL'].includes(
         String(row[14] || '').trim().toUpperCase()
-      )) continue;
+      )) {
+        continue;
+      }
 
       const orderId = String(row[15] || '').trim();
       const symbol = String(row[4] || '').trim().toUpperCase();
@@ -1925,12 +1921,15 @@ function syncSellReservations() {
 
       const key = orderId + '|' + symbol;
 
-      if (!existing.has(key)) existing.set(key, []);
+      if (!existing.has(key)) {
+        existing.set(key, []);
+      }
+
       existing.get(key).push(i + 1);
     }
 
-    // تحرير الحجوزات مؤقتاً حتى لا تخصم مرتين.
-    for (const [key, rows] of existing.entries()) {
+    // تحرير الحجوزات مؤقتاً لإعادة حساب المتاح.
+    for (const rows of existing.values()) {
       for (const rowNumber of rows) {
         sheet.getRange(rowNumber, 11).setValue(0);
         sheet.getRange(rowNumber, 15).setValue('CANCELLED');
@@ -1948,26 +1947,18 @@ function syncSellReservations() {
 
     for (const item of plan) {
       const key = item.orderId + '|' + item.sellSymbol;
+
       if (plannedKeys.has(key)) continue;
       plannedKeys.add(key);
 
       const oldRows = existing.get(key) || [];
       let rowNumber;
 
-      if (oldRows.length) {
+      if (oldRows.length > 0) {
         rowNumber = oldRows[0];
-
-        // إلغاء النسخ المكررة مع الحفاظ على تاريخها.
-        for (let j = 1; j < oldRows.length; j++) {
-          const duplicateRow = oldRows[j];
-          sheet.getRange(duplicateRow, 11).setValue(0);
-          sheet.getRange(duplicateRow, 15).setValue('CANCELLED');
-          sheet.getRange(duplicateRow, 17).setValue(
-            'Duplicate reservation consolidated.'
-          );
-        }
       } else {
         rowNumber = sheet.getLastRow() + 1;
+
         const newRow = [
           Utilities.getUuid(),
           now,
@@ -1994,17 +1985,46 @@ function syncSellReservations() {
         continue;
       }
 
-      const old = sheet.getRange(rowNumber, 1, 1, 17)
-        .getValues()[0];
+      // جمع الكميات والمبالغ المخصصة من جميع السجلات القديمة.
+      let allocated = 0;
+      let previousGross = 0;
+      let previousFees = 0;
+      let previousNet = 0;
 
-      const allocated = Number(old[9]) || 0;
+      for (const oldRowNumber of oldRows) {
+        const old = backup[oldRowNumber - 1];
+
+        allocated += Number(old[9]) || 0;
+        previousGross += Number(old[11]) || 0;
+        previousFees += Number(old[12]) || 0;
+        previousNet += Number(old[13]) || 0;
+      }
+
+      // إلغاء النسخ المكررة دون حذف تاريخها.
+      for (let j = 1; j < oldRows.length; j++) {
+        const duplicateRow = oldRows[j];
+
+        sheet.getRange(duplicateRow, 11).setValue(0);
+        sheet.getRange(duplicateRow, 15).setValue('CANCELLED');
+        sheet.getRange(duplicateRow, 17).setValue(
+          'Duplicate reservation consolidated into row ' +
+          rowNumber
+        );
+      }
+
       const remaining = item.quantity;
 
-      const updated = old.slice();
+      const updated = sheet
+        .getRange(rowNumber, 1, 1, 17)
+        .getValues()[0];
 
+      updated[5] = item.targetSymbol;
       updated[8] = allocated + remaining;
       updated[9] = allocated;
       updated[10] = remaining;
+      updated[11] = previousGross;
+      updated[12] = previousFees;
+      updated[13] = previousNet;
       updated[14] = allocated > 0 ? 'PARTIAL' : 'PENDING';
       updated[15] = item.orderId;
       updated[16] =
@@ -2032,12 +2052,7 @@ function syncSellReservations() {
   } catch (error) {
     const currentRows = Math.max(sheet.getLastRow(), 1);
 
-    sheet.getRange(
-      1,
-      1,
-      currentRows,
-      17
-    ).clearContent();
+    sheet.getRange(1, 1, currentRows, 17).clearContent();
 
     if (sheet.getMaxRows() < backup.length) {
       sheet.insertRowsAfter(
@@ -2055,6 +2070,7 @@ function syncSellReservations() {
     lock.releaseLock();
   }
 }
+
 
 
 
