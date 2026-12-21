@@ -2694,6 +2694,7 @@ function processSellTransaction(transactionRow) {
 
 
 
+
 function processBuyTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2875,6 +2876,7 @@ function processBuyTransaction(transactionRow) {
 
   return quantity - remainingBought;
 }
+
 
 
 
