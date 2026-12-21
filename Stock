@@ -2098,26 +2098,27 @@ function syncSellReservations() {
 
 
 
+
 function syncDividendBuyOrders() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
-  const settings = ss.getSheetByName('Settings');
 
-  if (!systemData || !settings) {
-    throw new Error('Required sheet not found.');
+  if (!systemData) {
+    throw new Error('System Data sheet not found.');
   }
 
   const events = systemData.getDataRange().getValues();
   const dividends = getDividendAmounts();
   const dividendStocks = getDividendStockSymbols();
-  const feeRate = Number(settings.getRange('B2').getValue()) || 0;
 
   const spent = {};
   const proceeds = {};
   const activeOrders = new Map();
 
+  // قراءة العمليات السابقة وأوامر الشراء النشطة.
   for (let i = 1; i < events.length; i++) {
     const event = events[i];
+
     const type = String(event[3] || '').trim().toUpperCase();
     const target = String(event[5] || '').trim().toUpperCase();
     const status = String(event[14] || '').trim().toUpperCase();
@@ -2139,13 +2140,18 @@ function syncDividendBuyOrders() {
       ['PENDING', 'PARTIAL'].includes(status)
     ) {
       const symbol = String(event[4] || '').trim().toUpperCase();
+
       if (!symbol) continue;
 
-      if (!activeOrders.has(symbol)) activeOrders.set(symbol, []);
+      if (!activeOrders.has(symbol)) {
+        activeOrders.set(symbol, []);
+      }
 
       activeOrders.get(symbol).push({
         row: i + 1,
-        allocated: Number(event[9]) || 0
+        allocated: Number(event[9]) || 0,
+        gross: Number(event[11]) || 0,
+        fees: Number(event[12]) || 0
       });
     }
   }
@@ -2161,6 +2167,7 @@ function syncDividendBuyOrders() {
   for (const symbol of symbols) {
     const orders = activeOrders.get(symbol) || [];
 
+    // إذا لم يعد السهم محدداً كسهم توزيعات.
     if (!dividendStocks.has(symbol)) {
       for (const order of orders) {
         systemData.getRange(order.row, 11).setValue(0);
@@ -2170,14 +2177,18 @@ function syncDividendBuyOrders() {
           'Stock is no longer marked as dividend stock.'
         );
       }
+
       continue;
     }
 
+    // الرصيد = التوزيعات + صافي البيع - المشتريات المنفذة.
     const balance = Math.max(
       0,
-      (Number(dividends[symbol]) || 0) +
-      (Number(proceeds[symbol]) || 0) -
-      (Number(spent[symbol]) || 0)
+      Math.round((
+        (Number(dividends[symbol]) || 0) +
+        (Number(proceeds[symbol]) || 0) -
+        (Number(spent[symbol]) || 0)
+      ) * 100) / 100
     );
 
     const stats = getDailyPriceStats(symbol);
@@ -2185,18 +2196,38 @@ function syncDividendBuyOrders() {
 
     if (price <= 0) continue;
 
-    // احتساب العمولة الفعلية بالتقريب إلى هللة.
-    const unitCost = price * (1 + feeRate);
-    const quantity = Math.floor(balance / unitCost);
-    const reserve = quantity > 0
-      ? quantity * price +
-        calculateEstimatedFee(quantity * price)
-      : 0;
+    // حساب الكمية باستخدام العمولة الفعلية المقربة إلى هللة.
+    let quantity = 0;
+    let reserve = 0;
 
-    if (orders.length) {
+    while (true) {
+      const nextQuantity = quantity + 1;
+      const gross = nextQuantity * price;
+      const fee = calculateEstimatedFee(gross);
+      const totalCost = Math.round((gross + fee) * 100) / 100;
+
+      if (totalCost > balance + 0.000001) break;
+
+      quantity = nextQuantity;
+      reserve = totalCost;
+    }
+
+    if (orders.length > 0) {
+      // دمج الأوامر القديمة مع المحافظة على التنفيذ السابق.
       const main = orders[0];
+
       const allocated = orders.reduce(
         (sum, order) => sum + order.allocated,
+        0
+      );
+
+      const executedGross = orders.reduce(
+        (sum, order) => sum + order.gross,
+        0
+      );
+
+      const executedFees = orders.reduce(
+        (sum, order) => sum + order.fees,
         0
       );
 
@@ -2206,8 +2237,8 @@ function syncDividendBuyOrders() {
         allocated + quantity,
         allocated,
         quantity,
-        0,
-        0,
+        executedGross,
+        executedFees,
         reserve,
         quantity > 0
           ? (allocated > 0 ? 'PARTIAL' : 'PENDING')
@@ -2218,13 +2249,15 @@ function syncDividendBuyOrders() {
         'Available balance: ' + balance.toFixed(2)
       );
 
+      // إلغاء النسخ المكررة بعد دمج بياناتها.
       for (let i = 1; i < orders.length; i++) {
         const duplicate = orders[i].row;
+
         systemData.getRange(duplicate, 11).setValue(0);
         systemData.getRange(duplicate, 14).setValue(0);
         systemData.getRange(duplicate, 15).setValue('CANCELLED');
         systemData.getRange(duplicate, 17).setValue(
-          'Duplicate order consolidated.'
+          'Duplicate order consolidated into row ' + row
         );
       }
 
@@ -2232,6 +2265,7 @@ function syncDividendBuyOrders() {
       continue;
     }
 
+    // لا ننشئ أمراً حتى يصبح الرصيد كافياً لشراء سهم واحد.
     if (quantity <= 0) continue;
 
     systemData.appendRow([
@@ -2259,6 +2293,7 @@ function syncDividendBuyOrders() {
 
   return changed;
 }
+
 
 
 
