@@ -2491,6 +2491,7 @@ function recordDividendDate(e) {
 
 
 
+
 function processSellTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2530,10 +2531,8 @@ function processSellTransaction(transactionRow) {
     }
   }
 
-  const averageCost =
-    getAverageBuyCostBeforeTransaction(symbol, transactionRow);
-
   const now = new Date();
+
   const newEvents = [[
     Utilities.getUuid(),
     now,
@@ -2627,36 +2626,10 @@ function processSellTransaction(transactionRow) {
       'Dividend sale proceeds'
     ]);
 
-    const actualLoss = Math.max(
-      0,
-      averageCost * allocatedNow - allocatedNet
-    );
-
-    if (actualLoss > 0) {
-      newEvents.push([
-        Utilities.getUuid(),
-        now,
-        row[0],
-        'DIVIDEND_LOSS',
-        symbol,
-        reservation.targetSymbol,
-        'TRANSACTION',
-        transactionRow,
-        allocatedNow,
-        allocatedNow,
-        0,
-        0,
-        0,
-        actualLoss,
-        'COMPLETED',
-        transactionId,
-        'Actual realized loss charged to dividend budget'
-      ]);
-    }
-
     remainingSold -= allocatedNow;
   }
 
+  // أي كمية زائدة عن حجز التوزيعات تصبح أمر إعادة شراء.
   if (remainingSold > 0) {
     newEvents.push([
       Utilities.getUuid(),
@@ -2688,6 +2661,8 @@ function processSellTransaction(transactionRow) {
 
   return newEvents.length;
 }
+
+
 
 
 
@@ -2761,7 +2736,7 @@ function processBuyTransaction(transactionRow) {
       isDividend: eventType === 'DIVIDEND_BUY_ORDER'
     };
 
-    if (eventType === 'DIVIDEND_BUY_ORDER') {
+    if (order.isDividend) {
       dividendOrders.push(order);
     } else if (eventType === 'REBUY_RESERVATION') {
       rebuyOrders.push(order);
@@ -2771,7 +2746,7 @@ function processBuyTransaction(transactionRow) {
   dividendOrders.sort((a, b) => a.row - b.row);
   rebuyOrders.sort((a, b) => a.row - b.row);
 
-  // التوزيعات أولاً، ثم إعادة الشراء بالكمية المتبقية.
+  // أوامر التوزيعات أولاً، ثم إعادة الشراء بالكمية المتبقية.
   const ordersToProcess = [
     ...dividendOrders,
     ...rebuyOrders
@@ -2789,13 +2764,15 @@ function processBuyTransaction(transactionRow) {
       order.remaining
     );
 
-    // لا نتجاوز الرصيد المحجوز لأوامر التوزيعات.
+    // لا نتجاوز الرصيد النقدي المحجوز لأمر التوزيعات.
     if (order.isDividend) {
       while (allocatedNow > 0) {
         const ratio = allocatedNow / quantity;
-        const allocatedCost = gross * ratio + fees * ratio;
+        const allocatedCost =
+          gross * ratio + fees * ratio;
 
         if (allocatedCost <= order.reservedCash + 0.001) break;
+
         allocatedNow--;
       }
     }
@@ -2806,7 +2783,6 @@ function processBuyTransaction(transactionRow) {
     const allocatedGross = gross * ratio;
     const allocatedFees = fees * ratio;
     const allocatedCost = allocatedGross + allocatedFees;
-
     const newRemaining = order.remaining - allocatedNow;
 
     const newReserve = order.isDividend
@@ -2876,6 +2852,7 @@ function processBuyTransaction(transactionRow) {
 
   return quantity - remainingBought;
 }
+
 
 
 
