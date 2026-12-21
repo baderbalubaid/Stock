@@ -1714,6 +1714,7 @@ function getSellCandidates() {
 
 
 
+
 function getSellReservationPlan() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
@@ -1726,47 +1727,60 @@ function getSellReservationPlan() {
   const candidates = getSellCandidates();
   const dividends = getDividendAmounts();
 
-  const realizedLossByTarget = {};
+  const soldCostBasisByTarget = {};
   const soldSymbolsByTarget = {};
 
-  // قراءة الخسائر المحققة والأسهم التي تم البيع منها
-  // بالفعل لصالح كل سهم توزيعات.
+  // احتساب تكلفة الأسهم التي تم بيعها فعلياً
+  // وتخصيص حصيلتها لنفس سهم التوزيعات.
   for (let i = 1; i < events.length; i++) {
     const row = events[i];
+
     const type = String(row[3] || '').trim().toUpperCase();
     const status = String(row[14] || '').trim().toUpperCase();
 
+    if (type !== 'DIVIDEND_SELL' || status !== 'COMPLETED') {
+      continue;
+    }
+
     const target = String(row[5] || '').trim().toUpperCase();
     const sellSymbol = String(row[4] || '').trim().toUpperCase();
+    const transactionRow = Number(row[7]) || 0;
+    const quantity = Number(row[9]) || Number(row[8]) || 0;
 
-    if (!target || status !== 'COMPLETED') continue;
-
-    if (type === 'DIVIDEND_LOSS') {
-      realizedLossByTarget[target] =
-        (realizedLossByTarget[target] || 0) +
-        (Number(row[13]) || 0);
+    if (!target || !sellSymbol || !transactionRow || quantity <= 0) {
+      continue;
     }
 
-    if (type === 'DIVIDEND_SELL' && sellSymbol) {
-      if (!soldSymbolsByTarget[target]) {
-        soldSymbolsByTarget[target] = new Set();
-      }
+    const averageCost = getAverageBuyCostBeforeTransaction(
+      sellSymbol,
+      transactionRow
+    );
 
-      soldSymbolsByTarget[target].add(sellSymbol);
+    const costBasis = averageCost * quantity;
+
+    soldCostBasisByTarget[target] =
+      (soldCostBasisByTarget[target] || 0) + costBasis;
+
+    if (!soldSymbolsByTarget[target]) {
+      soldSymbolsByTarget[target] = new Set();
     }
+
+    soldSymbolsByTarget[target].add(sellSymbol);
   }
 
   const availableBySymbol = new Map(
     candidates.map(item => [item.symbol, item.quantity])
   );
 
+  // ميزانية البيع تقاس بتكلفة الشراء التاريخية،
+  // وليس بالخسارة بين سعر الشراء والسعر الحالي.
   const budgetByTarget = {};
 
   for (const target of Object.keys(dividends)) {
     budgetByTarget[target] = Math.max(
       0,
       (Number(dividends[target]) || 0) -
-      (Number(realizedLossByTarget[target]) || 0)
+      (Number(soldCostBasisByTarget[target]) || 0)
     );
   }
 
@@ -1799,52 +1813,40 @@ function getSellReservationPlan() {
 
     for (const candidate of candidates) {
       if (remainingBudget <= 0) break;
-
       if (candidate.symbol === target) continue;
 
-      // لا تنشئ أمر بيع جديداً من سهم سبق بيعه
-      // وتخصيص حصيلته لنفس سهم التوزيعات.
+      // لا نكرر البيع من نفس السهم لنفس هدف التوزيعات.
       if (alreadySold.has(candidate.symbol)) continue;
 
       const available = Number(
         availableBySymbol.get(candidate.symbol)
       ) || 0;
 
-      if (available <= 0) continue;
+      const averageCost = Number(candidate.averageBuyPrice) || 0;
 
-      let quantity = Math.min(
-        available,
-        Math.floor(
-          remainingBudget / candidate.lossPerShare
-        )
-      );
+      if (available <= 0 || averageCost <= 0) continue;
+
+      // الكمية حسب تكلفة الشراء التاريخية.
+      // نسمح بالتقريب للأعلى إذا كان الفرق أقل من 5%.
+      const ratio = remainingBudget / averageCost;
+      let quantity = Math.floor(ratio);
+
+      if (ratio - quantity >= 0.95) {
+        quantity++;
+      }
+
+      quantity = Math.min(available, quantity);
 
       if (quantity <= 0) continue;
 
-      let estimatedLoss =
-        quantity * (
-          candidate.averageBuyPrice -
-          candidate.currentPrice
-        ) +
+      const allocatedCostBasis = quantity * averageCost;
+
+      // تقدير الخسارة الفعلية للعرض فقط.
+      const estimatedLoss =
+        quantity * (averageCost - candidate.currentPrice) +
         calculateEstimatedFee(
           quantity * candidate.currentPrice
         );
-
-      while (quantity > 0 && estimatedLoss > remainingBudget) {
-        quantity--;
-
-        estimatedLoss = quantity > 0
-          ? quantity * (
-              candidate.averageBuyPrice -
-              candidate.currentPrice
-            ) +
-            calculateEstimatedFee(
-              quantity * candidate.currentPrice
-            )
-          : 0;
-      }
-
-      if (quantity <= 0) continue;
 
       const grossProceeds =
         quantity * candidate.currentPrice;
@@ -1861,7 +1863,12 @@ function getSellReservationPlan() {
         estimatedProceeds: grossProceeds - estimatedFees
       });
 
-      remainingBudget -= estimatedLoss;
+      // خصم تكلفة الأسهم التاريخية من ميزانية التوزيعات.
+      remainingBudget = Math.max(
+        0,
+        remainingBudget - allocatedCostBasis
+      );
+
       budgetByTarget[target] = remainingBudget;
 
       availableBySymbol.set(
@@ -1873,6 +1880,7 @@ function getSellReservationPlan() {
 
   return plan;
 }
+
 
 function syncSellReservations() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
