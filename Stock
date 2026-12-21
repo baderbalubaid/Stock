@@ -2490,9 +2490,6 @@ function recordDividendDate(e) {
 
 
 
-
-
-
 function processSellTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2528,7 +2525,7 @@ function processSellTransaction(transactionRow) {
 
   const events = systemData.getDataRange().getValues();
 
-  // منع معالجة عملية البيع مرتين.
+  // منع معالجة البيع مرتين.
   for (let i = 1; i < events.length; i++) {
     if (String(events[i][15] || '').trim() === transactionId) {
       return 0;
@@ -2589,7 +2586,7 @@ function processSellTransaction(transactionRow) {
 
   let remainingSold = quantity;
 
-  // ربط البيع بحجوزات التوزيعات أولاً.
+  // ربط البيع بحجوزات التوزيعات أولًا.
   for (const reservation of reservations) {
     if (remainingSold <= 0) break;
 
@@ -2637,7 +2634,7 @@ function processSellTransaction(transactionRow) {
     remainingSold -= allocatedNow;
   }
 
-  // أي كمية زائدة عن حجوزات التوزيعات تصبح أمر إعادة شراء.
+  // الكمية الزائدة عن حجوزات التوزيعات تصبح أمر إعادة شراء.
   if (remainingSold > 0) {
     newEvents.push([
       Utilities.getUuid(),
@@ -2672,13 +2669,6 @@ function processSellTransaction(transactionRow) {
 
 
 
-
-
-
-
-
-
-
 function processBuyTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2703,7 +2693,9 @@ function processBuyTransaction(transactionRow) {
   }
 
   const transactionId = String(row[7] || '').trim();
-  if (!transactionId) throw new Error('Transaction ID missing.');
+  if (!transactionId) {
+    throw new Error('Transaction ID missing.');
+  }
 
   const enteredFees = Number(row[6]) || 0;
   const fees = enteredFees > 0
@@ -2712,6 +2704,7 @@ function processBuyTransaction(transactionRow) {
 
   const events = systemData.getDataRange().getValues();
 
+  // منع معالجة العملية نفسها أكثر من مرة.
   for (let i = 1; i < events.length; i++) {
     if (String(events[i][15] || '').trim() === transactionId) {
       return 0;
@@ -2732,7 +2725,9 @@ function processBuyTransaction(transactionRow) {
       orderSymbol !== symbol ||
       !['PENDING', 'PARTIAL'].includes(status) ||
       remaining <= 0
-    ) continue;
+    ) {
+      continue;
+    }
 
     const order = {
       row: i + 1,
@@ -2745,7 +2740,7 @@ function processBuyTransaction(transactionRow) {
       isDividend: eventType === 'DIVIDEND_BUY_ORDER'
     };
 
-    if (order.isDividend) {
+    if (eventType === 'DIVIDEND_BUY_ORDER') {
       dividendOrders.push(order);
     } else if (eventType === 'REBUY_RESERVATION') {
       rebuyOrders.push(order);
@@ -2755,7 +2750,7 @@ function processBuyTransaction(transactionRow) {
   dividendOrders.sort((a, b) => a.row - b.row);
   rebuyOrders.sort((a, b) => a.row - b.row);
 
-  // أوامر التوزيعات أولاً، ثم إعادة الشراء بالكمية المتبقية.
+  // أولوية أوامر التوزيعات ثم أوامر إعادة الشراء.
   const ordersToProcess = [
     ...dividendOrders,
     ...rebuyOrders
@@ -2773,14 +2768,15 @@ function processBuyTransaction(transactionRow) {
       order.remaining
     );
 
-    // لا نتجاوز الرصيد النقدي المحجوز لأمر التوزيعات.
+    // لا نخصص لأمر التوزيعات أكثر من رصيده النقدي المحجوز.
     if (order.isDividend) {
       while (allocatedNow > 0) {
         const ratio = allocatedNow / quantity;
-        const allocatedCost =
-          gross * ratio + fees * ratio;
+        const allocatedCost = (gross + fees) * ratio;
 
-        if (allocatedCost <= order.reservedCash + 0.001) break;
+        if (allocatedCost <= order.reservedCash + 0.001) {
+          break;
+        }
 
         allocatedNow--;
       }
@@ -2861,7 +2857,6 @@ function processBuyTransaction(transactionRow) {
 
   return quantity - remainingBought;
 }
-
 
 
 
