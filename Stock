@@ -2492,6 +2492,7 @@ function recordDividendDate(e) {
 
 
 
+
 function processSellTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2516,7 +2517,9 @@ function processSellTransaction(transactionRow) {
   }
 
   const transactionId = String(row[7] || '').trim();
-  if (!transactionId) throw new Error('Transaction ID missing.');
+  if (!transactionId) {
+    throw new Error('Transaction ID missing.');
+  }
 
   const enteredFees = Number(row[6]) || 0;
   const fees = enteredFees > 0
@@ -2525,6 +2528,7 @@ function processSellTransaction(transactionRow) {
 
   const events = systemData.getDataRange().getValues();
 
+  // منع معالجة عملية البيع مرتين.
   for (let i = 1; i < events.length; i++) {
     if (String(events[i][15] || '').trim() === transactionId) {
       return 0;
@@ -2553,6 +2557,7 @@ function processSellTransaction(transactionRow) {
     'Sell transaction processing record'
   ]];
 
+  // البحث عن حجوزات البيع الخاصة بالتوزيعات.
   const reservations = [];
 
   for (let i = 1; i < events.length; i++) {
@@ -2565,7 +2570,9 @@ function processSellTransaction(transactionRow) {
         String(event[14] || '').trim().toUpperCase()
       ) ||
       (Number(event[10]) || 0) <= 0
-    ) continue;
+    ) {
+      continue;
+    }
 
     reservations.push({
       row: i + 1,
@@ -2582,6 +2589,7 @@ function processSellTransaction(transactionRow) {
 
   let remainingSold = quantity;
 
+  // ربط البيع بحجوزات التوزيعات أولاً.
   for (const reservation of reservations) {
     if (remainingSold <= 0) break;
 
@@ -2629,7 +2637,7 @@ function processSellTransaction(transactionRow) {
     remainingSold -= allocatedNow;
   }
 
-  // أي كمية زائدة عن حجز التوزيعات تصبح أمر إعادة شراء.
+  // أي كمية زائدة عن حجوزات التوزيعات تصبح أمر إعادة شراء.
   if (remainingSold > 0) {
     newEvents.push([
       Utilities.getUuid(),
@@ -2661,6 +2669,7 @@ function processSellTransaction(transactionRow) {
 
   return newEvents.length;
 }
+
 
 
 
