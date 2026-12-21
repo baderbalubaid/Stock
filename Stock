@@ -2693,6 +2693,7 @@ function processSellTransaction(transactionRow) {
 
 
 
+
 function processBuyTransaction(transactionRow) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const transactions = ss.getSheetByName('Transactions');
@@ -2755,7 +2756,8 @@ function processBuyTransaction(transactionRow) {
       gross: Number(event[11]) || 0,
       fees: Number(event[12]) || 0,
       reservedCash: Number(event[13]) || 0,
-      targetSymbol: String(event[5] || '').trim().toUpperCase()
+      targetSymbol: String(event[5] || '').trim().toUpperCase(),
+      isDividend: eventType === 'DIVIDEND_BUY_ORDER'
     };
 
     if (eventType === 'DIVIDEND_BUY_ORDER') {
@@ -2768,10 +2770,11 @@ function processBuyTransaction(transactionRow) {
   dividendOrders.sort((a, b) => a.row - b.row);
   rebuyOrders.sort((a, b) => a.row - b.row);
 
-  // إذا يوجد أمر توزيعات، لا نخصم الزيادة من أوامر Rebuy.
-  const ordersToProcess = dividendOrders.length
-    ? dividendOrders
-    : rebuyOrders;
+  // التوزيعات أولاً، ثم إعادة الشراء بالكمية المتبقية.
+  const ordersToProcess = [
+    ...dividendOrders,
+    ...rebuyOrders
+  ];
 
   let remainingBought = quantity;
   const newEvents = [];
@@ -2785,11 +2788,11 @@ function processBuyTransaction(transactionRow) {
       order.remaining
     );
 
-    if (dividendOrders.length) {
+    // لا نتجاوز الرصيد المحجوز لأوامر التوزيعات.
+    if (order.isDividend) {
       while (allocatedNow > 0) {
         const ratio = allocatedNow / quantity;
-        const allocatedCost =
-          gross * ratio + fees * ratio;
+        const allocatedCost = gross * ratio + fees * ratio;
 
         if (allocatedCost <= order.reservedCash + 0.001) break;
         allocatedNow--;
@@ -2802,9 +2805,10 @@ function processBuyTransaction(transactionRow) {
     const allocatedGross = gross * ratio;
     const allocatedFees = fees * ratio;
     const allocatedCost = allocatedGross + allocatedFees;
+
     const newRemaining = order.remaining - allocatedNow;
 
-    const newReserve = dividendOrders.length
+    const newReserve = order.isDividend
       ? Math.max(0, order.reservedCash - allocatedCost)
       : 0;
 
@@ -2817,7 +2821,7 @@ function processBuyTransaction(transactionRow) {
       newRemaining <= 0 ? 'COMPLETED' : 'PARTIAL'
     ]]);
 
-    if (dividendOrders.length) {
+    if (order.isDividend) {
       newEvents.push([
         Utilities.getUuid(),
         now,
@@ -2871,6 +2875,7 @@ function processBuyTransaction(transactionRow) {
 
   return quantity - remainingBought;
 }
+
 
 
 function setupTransactionIDs() {
