@@ -1717,6 +1717,8 @@ function getSellCandidates() {
 
 
 
+
+
 function getSellReservationPlan() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
@@ -1728,7 +1730,9 @@ function getSellReservationPlan() {
   const events = systemData.getDataRange().getValues();
   const candidates = getSellCandidates();
   const dividends = getDividendAmounts();
+  const dividendStocks = getDividendStockSymbols();
 
+  // تكلفة الأسهم التي سبق بيعها لكل سهم توزيعات.
   const soldCostBasisByTarget = {};
 
   for (let i = 1; i < events.length; i++) {
@@ -1760,45 +1764,22 @@ function getSellReservationPlan() {
       averageCost * quantity;
   }
 
-  // جمع الحجوزات القديمة النشطة حتى لا تخصم مرتين.
-  const oldReservationsBySymbol = {};
-
-  for (let i = 1; i < events.length; i++) {
-    const row = events[i];
-
-    if (
-      String(row[3] || '').trim().toUpperCase() !== 'SELL_RESERVATION' ||
-      !['PENDING', 'PARTIAL'].includes(
-        String(row[14] || '').trim().toUpperCase()
-      )
-    ) {
-      continue;
-    }
-
-    const symbol = String(row[4] || '').trim().toUpperCase();
-
-    oldReservationsBySymbol[symbol] =
-      (oldReservationsBySymbol[symbol] || 0) +
-      (Number(row[10]) || 0);
-  }
-
+  // الكمية المتاحة فعلياً بعد استبعاد الحجوزات القديمة.
   const availableBySymbol = new Map();
 
   for (const candidate of candidates) {
-    const oldReserved =
-      Number(oldReservationsBySymbol[candidate.symbol]) || 0;
-
-    const owned = Number(candidate.quantity) + oldReserved;
-
     availableBySymbol.set(
       candidate.symbol,
-      Math.max(0, owned - oldReserved)
+      Number(candidate.quantity) || 0
     );
   }
 
+  // ميزانية البيع لكل سهم توزيعات.
   const budgetByTarget = {};
 
   for (const target of Object.keys(dividends)) {
+    if (!dividendStocks.has(target)) continue;
+
     budgetByTarget[target] = Math.max(
       0,
       (Number(dividends[target]) || 0) -
@@ -1808,44 +1789,43 @@ function getSellReservationPlan() {
 
   const plan = [];
 
-  for (let i = 1; i < events.length; i++) {
-    const order = events[i];
-
-    if (
-      String(order[3] || '').trim().toUpperCase() !==
-        'DIVIDEND_BUY_ORDER' ||
-      !['PENDING', 'PARTIAL'].includes(
-        String(order[14] || '').trim().toUpperCase()
-      ) ||
-      (Number(order[10]) || 0) <= 0
-    ) {
-      continue;
-    }
-
-    const orderId = String(order[0] || '').trim();
-    const target = String(order[4] || '').trim().toUpperCase();
-
-    if (!orderId || !target) continue;
-
-    let remainingBudget = Number(budgetByTarget[target]) || 0;
+  // معالجة كل سهم توزيعات بشكل مستقل.
+  for (const target of Object.keys(budgetByTarget)) {
+    let remainingBudget = budgetByTarget[target];
 
     if (remainingBudget <= 0) continue;
 
+    // معرف ثابت لكل سهم مستهدف، حتى لو لم يوجد أمر شراء بعد.
+    const orderId = 'DIVIDEND_TARGET_' + target;
+
     for (const candidate of candidates) {
       if (remainingBudget <= 0) break;
+
       if (candidate.symbol === target) continue;
 
       const available = Number(
         availableBySymbol.get(candidate.symbol)
       ) || 0;
 
-      const averageCost = Number(candidate.averageBuyPrice) || 0;
+      const averageCost =
+        Number(candidate.averageBuyPrice) || 0;
 
-      if (available <= 0 || averageCost <= 0) continue;
+      const currentPrice =
+        Number(candidate.currentPrice) || 0;
 
+      if (
+        available <= 0 ||
+        averageCost <= 0 ||
+        currentPrice <= 0
+      ) {
+        continue;
+      }
+
+      // حساب كمية البيع حسب متوسط تكلفة الشراء.
       const ratio = remainingBudget / averageCost;
       let quantity = Math.floor(ratio);
 
+      // الاحتفاظ بقاعدة التقريب المتفق عليها.
       if (ratio - quantity >= 0.95) {
         quantity++;
       }
@@ -1855,18 +1835,18 @@ function getSellReservationPlan() {
       if (quantity <= 0) continue;
 
       const allocatedCostBasis = quantity * averageCost;
-      const grossProceeds = quantity * candidate.currentPrice;
+      const grossProceeds = quantity * currentPrice;
       const estimatedFees = calculateEstimatedFee(grossProceeds);
 
       const estimatedLoss =
-        quantity * (averageCost - candidate.currentPrice) +
+        quantity * (averageCost - currentPrice) +
         estimatedFees;
 
       plan.push({
-        orderId,
+        orderId: orderId,
         sellSymbol: candidate.symbol,
         targetSymbol: target,
-        quantity,
+        quantity: quantity,
         estimatedCost: estimatedLoss,
         estimatedProceeds: grossProceeds - estimatedFees
       });
@@ -1875,8 +1855,6 @@ function getSellReservationPlan() {
         0,
         remainingBudget - allocatedCostBasis
       );
-
-      budgetByTarget[target] = remainingBudget;
 
       availableBySymbol.set(
         candidate.symbol,
@@ -1887,6 +1865,8 @@ function getSellReservationPlan() {
 
   return plan;
 }
+
+
 
 
 
@@ -2099,6 +2079,7 @@ function syncSellReservations() {
 
 
 
+
 function syncDividendBuyOrders() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const systemData = ss.getSheetByName('System Data');
@@ -2293,6 +2274,7 @@ function syncDividendBuyOrders() {
 
   return changed;
 }
+
 
 
 
